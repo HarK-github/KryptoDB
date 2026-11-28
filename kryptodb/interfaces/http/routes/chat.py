@@ -404,6 +404,9 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
 
             bound_agent_id = requested_agent if (ws_context.is_system and requested_agent) else ws_context.agent_id
             bound_scope = effective_scopes[0] if effective_scopes else requested_scope
+            os.environ["AGENT_ID"] = bound_agent_id
+            if token:
+                os.environ["KRYPTODB_API_KEY"] = token
 
             from langchain_core.messages import HumanMessage
             input_state = {

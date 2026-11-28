@@ -488,6 +488,12 @@ class EncryptedNeo4jMemoryStore:
         self._sync_vector_upsert(scope, new_fact.id, new_desc)
         return new_fact
 
+    def revoke(self, id: str, context: RequestContext) -> bool:
+        return self.forget_fact(fact_id=id, context=context)
+
+    def revoke_by_user(self, user_id: str, context: RequestContext) -> int:
+        return 0
+
     def forget_fact(self, fact_id: str, context: RequestContext, scope: Optional[str] = None) -> bool:
         target_scope = scope or (next(iter(context.active_scopes)) if context.active_scopes else "default")
         rows = self._run_query(

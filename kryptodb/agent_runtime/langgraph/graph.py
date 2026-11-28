@@ -94,22 +94,24 @@ def query_memory_tool(
         query_str = ""
 
     req_scope = None if requested_scope in ("AUTO", "*", "GLOBAL", "") else requested_scope
+    scopes = [req_scope] if req_scope else ["default", "research", "engineering"]
     try:
         response = httpx.post(
-            f"{DAEMON_URL}/memory/{agent_id}/query",
+            f"{DAEMON_URL}/v1/memory/search",
             headers=request_headers(),
             json={
-                "mode": mode,
-                "requested_scope": req_scope,
-                "subject_id": subject_id,
                 "query": query_str,
+                "scopes": scopes,
+                "top_k": 10,
             },
             timeout=10.0
         )
         if response.status_code == 403:
             return json.dumps({"status": "denied_permission", "facts": []})
         elif response.status_code == 200:
-            return json.dumps(response.json(), indent=2)
+            hits = response.json()
+            facts = hits if isinstance(hits, list) else hits.get("facts", [])
+            return json.dumps({"status": "ok", "facts": facts}, indent=2)
         else:
             return json.dumps({"status": "not_found", "facts": []})
     except Exception as exc:
@@ -142,11 +144,13 @@ def propose_fact_tool(
     # Strictly route writes through daemon HTTP API (never bypass auth/PolicyEngine)
     try:
         response = httpx.post(
-            f"{DAEMON_URL}/memory/remember",
+            f"{DAEMON_URL}/v1/memory/propose",
             headers=request_headers(),
             json={
-                "agent_id": agent_id,
-                "fact": fact_payload,
+                "subject": subj_val,
+                "predicate": pred_val,
+                "object": obj_val,
+                "description": description or f"{subj_val} {pred_val} {obj_val}",
                 "scope": scope_val,
             },
             timeout=5.0,
@@ -177,7 +181,7 @@ def revoke_fact_tool(
     try:
         if fact_id:
             response = httpx.delete(
-                f"{DAEMON_URL}/api/v1/memory/revoke/{fact_id}",
+                f"{DAEMON_URL}/v1/memory/{fact_id}",
                 headers=request_headers(),
                 timeout=5.0,
             )
