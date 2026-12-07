@@ -24,8 +24,12 @@ def test_kryptodb_tools_invocation():
     assert "status" in res_propose or "edge_id" in res_propose
 
 
-def test_tool_calling_graph_execution():
+def test_tool_calling_graph_execution(memory_daemon):
     """Verify ToolNode and tools_condition agentic loop in pipeline."""
+    memory_daemon.facts = [{
+        "edge_id": "fact-seed", "source": "Alice", "predicate": "MANAGES", "target": "Bob",
+        "scope": "default", "confidence": 1.0,
+    }]
     graph = get_compiled_graph()
 
     initial_input = {

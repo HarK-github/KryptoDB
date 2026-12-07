@@ -2,7 +2,7 @@
 
 Encapsulates the full Hybrid RRF + 2-hop traversal + retrospective edges + cross-encoder
 rerank pipeline for the plaintext (non-encrypted) storage mode.
-Injected into RetrievalService by wire_runtime_services() in kryptodb/daemon/app.py.
+Injected into RetrievalService by wire_services() in kryptodb/bootstrap.py.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from typing import Any, List, Optional
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.retrieval.hybrid_search import HybridSearchEngine
+from kryptodb.core.retrieval.query import is_retrospective_query
 from kryptodb.core.retrieval.ranking import AttributedMemoryResult, PathReranker
 from kryptodb.core.retrieval.traversal import MultiHopTraverser
 
@@ -25,7 +26,7 @@ class PlaintextNeo4jRetriever:
     Pipeline:
       1. Hybrid RRF seed discovery (vector + BM25)
       2. 2-hop Cypher traversal with cycle/hub suppression
-      3. Retrospective edge fetch
+      3. Superseded edges, only when the query asks about past state
       4. Cross-encoder reranking
     """
 
@@ -60,7 +61,8 @@ class PlaintextNeo4jRetriever:
 
         dt_now = context.now or datetime.now(timezone.utc)
         tenant_id = context.tenant_id
-        active_scopes = list(context.active_scopes) if context.active_scopes else None
+        # None disables the scope filter in Cypher, so only an authorized wildcard may produce it.
+        active_scopes = None if context.is_system else sorted(context.active_scopes)
         effective_cutoff = relevance_cutoff if relevance_cutoff is not None else settings.recall_relevance_cutoff
         effective_cap = top_k if top_k is not None else settings.recall_max_facts
 
@@ -98,9 +100,15 @@ class PlaintextNeo4jRetriever:
             now=dt_now,
         )
 
-        # 3. Retrospective edges
-        retro_paths = self._fetch_retrospective(seed_ids, seed_names, tenant_id, active_scopes)
-        all_paths = paths + retro_paths
+        # 3. Superseded edges belong in the results only for questions about the past
+        all_paths = paths
+        if is_retrospective_query(query):
+            retro_paths = self._fetch_retrospective(seed_ids, seed_names, tenant_id, active_scopes)
+            retro_edge_ids = {edge["edge_id"] for p in retro_paths for edge in p["path_edges"]}
+            all_paths = retro_paths + [
+                p for p in paths
+                if not any(edge["edge_id"] in retro_edge_ids for edge in p["path_edges"])
+            ]
 
         if not all_paths:
             return []

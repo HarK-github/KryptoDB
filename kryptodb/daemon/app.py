@@ -5,6 +5,7 @@ import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
+from dataclasses import fields
 from datetime import datetime, timezone
 from typing import Any, Dict
 
@@ -16,11 +17,12 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
-from kryptodb.core.context import RequestContext, create_system_context
+from kryptodb.bootstrap import RuntimeServices, configured_storage_mode, start_runtime, wire_services
+from kryptodb.core.context import RequestContext
 from kryptodb.core.identity.authentication import authenticator
+from kryptodb.core.identity.policy import searchable_scopes
 from kryptodb.infrastructure.audit_ledger import audit_ledger
 from kryptodb.infrastructure.neo4j.client import neo4j_client
-from kryptodb.infrastructure.neo4j.schema import ensure_schema
 from kryptodb.interfaces.http.middleware.context import authorize_or_403, require_context
 from kryptodb.interfaces.http.routes.admin import router as admin_router
 from kryptodb.interfaces.http.routes.chat import router as chat_router
@@ -33,146 +35,15 @@ logger = logging.getLogger("kryptodb.app")
 
 
 def wire_runtime_services(app: FastAPI, storage_mode: str) -> None:
-    """Sole composition root: instantiates and wires all concrete adapters into service singletons.
-
-    Called once during lifespan() startup. Reads KRYPTODB_STORAGE_MODE to choose the stack.
-    """
-    from kryptodb.core.memory.memory_service import memory_service
-    from kryptodb.core.retrieval.hybrid_search import configure_hybrid_search, hybrid_search_engine
-    from kryptodb.core.retrieval.ranking import path_reranker
-    from kryptodb.core.retrieval.service import configure_retrieval_queries, retrieval_service
-    from kryptodb.core.retrieval.traversal import configure_traversal
-    from kryptodb.infrastructure.embeddings.sentence_transformer import (
-        CrossEncoderReranker,
-        LocalSentenceEmbedder,
-    )
-    from kryptodb.infrastructure.neo4j import queries as _q
-
-    allow_ml_fallback = os.getenv("KRYPTODB_USE_REAL_EMBEDDINGS", "0") != "1"
-    embedder = LocalSentenceEmbedder(allow_fallback=allow_ml_fallback)
-    reranker = CrossEncoderReranker(allow_fallback=allow_ml_fallback)
-    hybrid_search_engine.embedder = embedder
-    if not reranker._use_fallback and reranker._model is not None:
-        path_reranker._cross_encoder = reranker._model
-        path_reranker._use_fallback = False
-
-    # Inject Cypher query strings into core/ modules (zero infrastructure imports in core/ at module level)
-    configure_hybrid_search(
-        client=neo4j_client,
-        queries={
-            "HYBRID_VECTOR_ENTITY_QUERY": getattr(_q, "HYBRID_VECTOR_ENTITY_QUERY", ""),
-            "HYBRID_FULLTEXT_ENTITY_QUERY": getattr(_q, "HYBRID_FULLTEXT_ENTITY_QUERY", ""),
-            "SEMANTIC_SEED_FALLBACK_ENTITY_QUERY": getattr(_q, "SEMANTIC_SEED_FALLBACK_ENTITY_QUERY", ""),
-            "SEMANTIC_SEED_FALLBACK_FACT_QUERY": getattr(_q, "SEMANTIC_SEED_FALLBACK_FACT_QUERY", ""),
-        },
-    )
-    configure_traversal(
-        traversal_1hop=getattr(_q, "TRAVERSAL_1HOP_QUERY", ""),
-        traversal_2hop=getattr(_q, "TRAVERSAL_2HOP_EXPANSION_QUERY", ""),
-    )
-    configure_retrieval_queries(retrospective_query=getattr(_q, "RETROSPECTIVE_FACTS_QUERY", ""))
-
-    if storage_mode == "encrypted":
-        _wire_encrypted_stack(app, memory_service, retrieval_service, embedder)
-    else:
-        _wire_plaintext_stack(app, memory_service, retrieval_service)
+    """Wires the service singletons and exposes the resulting adapters on app.state."""
+    _expose_runtime(app, wire_services(storage_mode))
 
 
-def _wire_plaintext_stack(app: FastAPI, memory_service: Any, retrieval_service: Any) -> None:
-    """Wire Neo4jMemoryStore + PlaintextNeo4jRetriever into the service singletons."""
-    from kryptodb.core.memory.entity_resolution import EntityResolver
-    from kryptodb.core.memory.entity_summarizer import EntitySummarizer
-    from kryptodb.core.retrieval.hybrid_search import hybrid_search_engine
-    from kryptodb.core.retrieval.ranking import path_reranker
-    from kryptodb.core.retrieval.traversal import multihop_traverser
-    from kryptodb.infrastructure.neo4j.plaintext_retriever import PlaintextNeo4jRetriever
-    from kryptodb.infrastructure.neo4j.queries import RETROSPECTIVE_FACTS_QUERY
-    from kryptodb.infrastructure.neo4j.store import Neo4jMemoryStore
-
-    store = Neo4jMemoryStore(client=neo4j_client)
-    retriever = PlaintextNeo4jRetriever(
-        hybrid_engine=hybrid_search_engine,
-        traverser=multihop_traverser,
-        reranker=path_reranker,
-        client=neo4j_client,
-        retrospective_query=RETROSPECTIVE_FACTS_QUERY,
-    )
-    summarizer = EntitySummarizer(storage_mode="plaintext")
-    resolver = EntityResolver()
-
-    memory_service.configure(
-        store=store,
-        client=neo4j_client,
-        entity_summarizer=summarizer,
-        entity_resolver=resolver,
-    )
-    retrieval_service.client = neo4j_client
-    retrieval_service.retriever = retriever
-
-    app.state.storage_mode = "plaintext"
-    app.state.entity_summarizer = summarizer
-    logger.info("KryptoDB plaintext storage mode active.")
-
-
-def _wire_encrypted_stack(app: FastAPI, memory_service: Any, retrieval_service: Any, embedder: Any = None) -> None:
-    """Wire EncryptedNeo4jMemoryStore + EncryptedRetrievalService into the service singletons."""
-    from kryptodb.core.embeddings.embedder import get_embedder
-    from kryptodb.core.memory.entity_summarizer import EntitySummarizer
-    from kryptodb.infrastructure.crypto.envelope import EnvelopeCipher
-    from kryptodb.infrastructure.crypto.keyring import LocalKeyFileProvider
-    from kryptodb.infrastructure.crypto.ram_vector_index import RAMVectorIndex
-    from kryptodb.infrastructure.neo4j.encrypted_retrieval import EncryptedRetrievalService
-    from kryptodb.infrastructure.neo4j.encrypted_store import EncryptedNeo4jMemoryStore
-    from kryptodb.workers.plaintext_audit import PlaintextAuditScanner
-
-    key_provider = LocalKeyFileProvider()  # fails closed if KRYPTODB_KEY_FILE is missing/invalid
-    vector_index = RAMVectorIndex()
-    embedder = embedder or get_embedder()
-    embed_fn = embedder.embed
-
-    enc_store = EncryptedNeo4jMemoryStore(
-        client=neo4j_client,
-        key_provider=key_provider,
-        vector_index=vector_index,
-        embed_fn=embed_fn,
-        audit_ledger=audit_ledger,
-    )
-    enc_store.ensure_schema()
-
-    enc_retrieval = EncryptedRetrievalService(
-        store=enc_store,
-        vector_index=vector_index,
-        embed_fn=embed_fn,
-    )
-
-    # Rebuild RAM vector index for configured scopes on startup
-    scopes_raw = os.getenv("KRYPTODB_ENCRYPTED_SCOPES", "default,research,engineering")
-    sys_ctx = create_system_context()
-    for scope in [s.strip() for s in scopes_raw.split(",") if s.strip()]:
-        report = enc_retrieval.rebuild_index_for_scope(scope, sys_ctx)
-        logger.info("Encrypted RAMVectorIndex rebuilt: %s", report)
-
-    scanner = PlaintextAuditScanner(client=neo4j_client)
-    app.state.storage_mode = "encrypted"
-    app.state.encrypted_store = enc_store
-    app.state.encrypted_retrieval = enc_retrieval
-    app.state.plaintext_scanner = scanner
-
-    # Wire services: use enc_retrieval's Retriever-protocol search() method
-    from kryptodb.core.memory.entity_resolution import EntityResolver
-    summarizer = EntitySummarizer(cipher=EnvelopeCipher(key_provider), storage_mode="encrypted")
-    resolver = EntityResolver()
-    memory_service.configure(
-        store=enc_store,
-        client=neo4j_client,
-        entity_summarizer=summarizer,
-        entity_resolver=resolver,
-    )
-    retrieval_service.client = neo4j_client
-    retrieval_service.retriever = enc_retrieval  # enc_retrieval.search() conforms to Retriever
-    app.state.entity_summarizer = summarizer
-
-    logger.info("KryptoDB encrypted storage mode active (kid=%s)", key_provider.bundle.current_kid)
+def _expose_runtime(app: FastAPI, services: RuntimeServices) -> None:
+    for field in fields(services):
+        value = getattr(services, field.name)
+        if value is not None:
+            setattr(app.state, field.name, value)
 
 
 async def _plaintext_audit_loop(app: FastAPI, interval_seconds: int) -> None:
@@ -200,27 +71,12 @@ async def lifespan(app: FastAPI):
     # 1. Fail-closed admin API key check (zero dev-key fallbacks)
     authenticator.validate_startup_config()
 
-    # 2. Optional JSON policy bootstrap (KRYPTODB_POLICY_FILE)
-    loaded = authenticator.load_policy_file()
-    if loaded:
-        logger.info("Loaded %d agent policy entries from JSON policy file", loaded)
+    # 2. Policy file, Neo4j connectivity, schema and storage-mode wiring (fail-fast)
+    services = start_runtime()
+    _expose_runtime(app, services)
+    storage_mode = services.storage_mode
 
-    # 3. Fail-fast Neo4j connectivity & schema bootstrap
-    if hasattr(neo4j_client, "connect") and not getattr(neo4j_client, "driver", None):
-        neo4j_client.connect()
-    if not getattr(neo4j_client, "driver", None):
-        raise RuntimeError("Neo4j driver failed to initialize; refusing to start.")
-    if hasattr(neo4j_client, "check_health") and not neo4j_client.check_health():
-        raise RuntimeError("Neo4j is unreachable on startup; refusing to start.")
-
-    report = ensure_schema(neo4j_client.driver)
-    logger.info("Schema & Index initialization report: %s", report)
-
-    # 4. Storage mode wiring via single composition root
-    storage_mode = os.getenv("KRYPTODB_STORAGE_MODE", "plaintext").strip().lower()
-    wire_runtime_services(app, storage_mode)
-
-    # 5. Start periodic PlaintextAuditScanner in encrypted mode
+    # 3. Start periodic PlaintextAuditScanner in encrypted mode
     audit_task: asyncio.Task[None] | None = None
     if storage_mode == "encrypted" and getattr(app.state, "plaintext_scanner", None) is not None:
         interval = int(os.getenv("KRYPTODB_AUDIT_INTERVAL_SECONDS", "300"))
@@ -234,8 +90,7 @@ async def lifespan(app: FastAPI):
             with contextlib.suppress(asyncio.CancelledError):
                 await audit_task
         try:
-            if neo4j_client.driver:
-                neo4j_client.driver.close()
+            neo4j_client.close()
         except Exception:
             pass
 
@@ -246,7 +101,7 @@ def _cors_origins() -> list[str]:
 
 
 def create_app() -> FastAPI:
-    storage_mode = os.getenv("KRYPTODB_STORAGE_MODE", "plaintext").strip().lower()
+    storage_mode = configured_storage_mode()
     desc = (
         "Encrypted GraphRAG & Multi-Agent Memory Infrastructure"
         if storage_mode == "encrypted"
@@ -320,7 +175,7 @@ def create_app() -> FastAPI:
         results = retrieval_service.search(
             query=query,
             tenant_id=context.tenant_id,
-            active_scopes=scopes,
+            active_scopes=searchable_scopes(scopes),
             now=context.now,
         )
         facts = []

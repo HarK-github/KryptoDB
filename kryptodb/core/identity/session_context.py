@@ -14,6 +14,18 @@ class SessionManager:
     """Manages active agent session contexts."""
     def __init__(self):
         self._sessions: Dict[str, SessionContext] = {}
+        self._narrowed: Dict[str, frozenset] = {}
+
+    def narrow(self, session_id: str, scopes: Optional[List[str]]) -> None:
+        """Limits a session to the given scopes, replacing any earlier limit. None removes it."""
+        if scopes is None:
+            self._narrowed.pop(session_id, None)
+        else:
+            self._narrowed[session_id] = frozenset(scopes)
+
+    def narrowed_scopes(self, session_id: str) -> Optional[frozenset]:
+        """The session's limit, or None when it may use everything its credentials allow."""
+        return self._narrowed.get(session_id)
 
     def get_or_create(
         self,

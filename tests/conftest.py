@@ -1,5 +1,17 @@
+import atexit
 import os
+import shutil
+import tempfile
+
 import pytest
+
+# Tests must never touch the developer's real key store, audit ledger, or chat history.
+# These are assigned, not defaulted, and must be set before any kryptodb import.
+_TEST_DATA_DIR = tempfile.mkdtemp(prefix="kryptodb-tests-")
+atexit.register(shutil.rmtree, _TEST_DATA_DIR, ignore_errors=True)
+os.environ["KRYPTODB_KEY_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "api_keys.db")
+os.environ["KRYPTODB_AUDIT_DB"] = os.path.join(_TEST_DATA_DIR, "audit.db")
+os.environ["KRYPTODB_CHECKPOINT_DB"] = os.path.join(_TEST_DATA_DIR, "checkpointer.sqlite")
 
 # Ensure standard test admin key and deterministic test LLM are configured
 os.environ.setdefault("KRYPTODB_ADMIN_API_KEY", "test-admin-key")
@@ -33,3 +45,35 @@ def ensure_default_test_api_keys():
     yield
     if "KRYPTODB_ADMIN_API_KEY" not in os.environ:
         os.environ["KRYPTODB_ADMIN_API_KEY"] = "test-admin-key"
+
+
+@pytest.fixture
+def memory_daemon(monkeypatch):
+    """Stands in for the daemon behind the agent's HTTP memory tools; records every request.
+
+    Facts live in `.facts` (search-hit edges). Set `.fail_with` to an HTTP status to make writes fail.
+    """
+    from types import SimpleNamespace
+
+    import httpx
+
+    from kryptodb.agent_runtime.langgraph import graph as agent_graph
+
+    daemon = SimpleNamespace(requests=[], facts=[], fail_with=None)
+
+    def respond(method, url, headers=None, json=None, timeout=None):
+        path = httpx.URL(url).path
+        daemon.requests.append(SimpleNamespace(method=method, path=path, headers=headers, json=json))
+        if path == "/v1/memory/search":
+            return httpx.Response(200, json=[{"provenance_path": [edge]} for edge in daemon.facts])
+        if daemon.fail_with:
+            return httpx.Response(daemon.fail_with, json={"detail": "refused"})
+        if path == "/v1/memory/propose":
+            return httpx.Response(200, json={**json, "id": f"fact-{len(daemon.requests)}", "status": "active"})
+        if method == "DELETE":
+            return httpx.Response(200, json={"status": "forgotten", "id": path.rsplit("/", 1)[1]})
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    monkeypatch.setattr(agent_graph.httpx, "post", lambda url, **kw: respond("POST", url, **kw))
+    monkeypatch.setattr(agent_graph.httpx, "delete", lambda url, **kw: respond("DELETE", url, **kw))
+    return daemon

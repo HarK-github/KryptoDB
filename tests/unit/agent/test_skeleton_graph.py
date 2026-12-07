@@ -54,7 +54,7 @@ def test_individual_nodes():
     assert len(extract_res["pending_facts"]) > 0
 
 
-def test_skeleton_graph_execution():
+def test_skeleton_graph_execution(memory_daemon):
     """Verify end-to-end execution of Phase 1 skeleton graph through Phase 3 pipeline."""
     graph = get_compiled_graph()
     

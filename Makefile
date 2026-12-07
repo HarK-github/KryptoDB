@@ -6,17 +6,17 @@ init:
 	@.venv/bin/pip install -e .
 
 start:
-	@echo "Booting storage layer (Neo4j & Redis)..."
-	@docker-compose up -d
+	@echo "Booting Neo4j..."
+	@docker compose up -d neo4j
 	@echo "Starting KryptoDB Daemon in the background..."
 	@uv run uvicorn kryptodb.daemon.app:app --port 8000 & echo $$! > .daemon.pid
-	@echo "KryptoDB is ready! You can now use the CLI or connect your MCP client."
+	@echo "KryptoDB is starting (it waits for Neo4j). API: http://localhost:8000/docs"
 
 stop:
 	@echo "Stopping KryptoDB Daemon..."
 	@if [ -f .daemon.pid ]; then kill `cat .daemon.pid` || true; rm .daemon.pid; fi
 	@echo "Stopping storage layer..."
-	@docker-compose down
+	@docker compose down
 
 logs:
-	@docker-compose logs -f
+	@docker compose logs -f

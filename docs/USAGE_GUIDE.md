@@ -162,7 +162,7 @@ Add to your MCP client config (e.g., `claude_desktop_config.json` or Cursor MCP 
       "command": "uv",
       "args": ["run", "--directory", "/path/to/KryptoDB", "python", "-m", "kryptodb.interfaces.mcp.server"],
       "env": {
-        "KRYPTODB_ADMIN_API_KEY": "your-strong-admin-secret",
+        "KRYPTODB_API_KEY": "<agent API key>",
         "NEO4J_URI": "bolt://localhost:7687",
         "NEO4J_USER": "neo4j",
         "NEO4J_PASSWORD": "password"

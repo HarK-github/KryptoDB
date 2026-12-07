@@ -64,6 +64,14 @@ WHERE {filter_clause}
 RETURN r, s.name AS subject, o.name AS object
 """
 
+LIST_FACTS_QUERY = """
+MATCH (s:Entity)-[r:FACT]->(o:Entity)
+WHERE {filter_clause}
+RETURN r, s.name AS subject, o.name AS object
+ORDER BY r.valid_from DESC, r.id
+SKIP $offset LIMIT $limit
+"""
+
 FIND_ACTIVE_BY_SUBJECT_PREDICATE_QUERY = """
 MATCH (s:Entity {tenant_id: $tenant_id})-[r:FACT {predicate: $predicate}]->(o:Entity)
 WHERE (s.norm_name = $norm_subject OR toLower(s.name) = $norm_subject)

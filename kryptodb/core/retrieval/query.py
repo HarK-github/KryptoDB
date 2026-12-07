@@ -25,6 +25,17 @@ TEMPORAL_KEYWORDS: Set[str] = {
 }
 
 
+_RETROSPECTIVE_PATTERN = re.compile(
+    r"\b(?:before|previously|used to|prior|history|historical|earlier|past|formerly)\b",
+    re.IGNORECASE,
+)
+
+
+def is_retrospective_query(query: str) -> bool:
+    """True when the query asks about past state, so superseded facts are relevant."""
+    return bool(_RETROSPECTIVE_PATTERN.search(query or ""))
+
+
 @dataclass(frozen=True)
 class ParsedQuery:
     raw_query: str

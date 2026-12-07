@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.episodic.events import record_event
 from kryptodb.core.episodic.summaries import summarize_session
+from kryptodb.core.identity.policy import searchable_scopes
 from kryptodb.core.memory.memory_service import memory_service
 from kryptodb.core.memory.models import MemoryRecord
 from kryptodb.core.retrieval.ranking import AttributedMemoryResult
@@ -104,7 +105,7 @@ async def search_memory_route(
     return retrieval_service.search(
         query=req.query,
         tenant_id=context.tenant_id,
-        active_scopes=effective_scopes,
+        active_scopes=searchable_scopes(effective_scopes),
         top_k=req.top_k,
         max_hops=req.max_hops,
         now=context.now,
@@ -113,8 +114,8 @@ async def search_memory_route(
 
 @v1_router.get("/memory", response_model=List[MemoryRecord])
 async def list_memories_route(
-    limit: int = 50,
-    offset: int = 0,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     context: RequestContext = Depends(get_request_context),
 ):
     authorize_or_403(context, "memory:read", audit_ledger=audit_ledger)
@@ -152,7 +153,8 @@ async def forget_memory_route(
     context: RequestContext = Depends(get_request_context),
 ):
     authorize_or_403(context, "memory:revoke", audit_ledger=audit_ledger)
-    memory_service.forget_memory(id=id, context=context)
+    if not memory_service.forget_memory(id=id, context=context):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Memory '{id}' not found.")
     audit_ledger.append(
         actor=context.agent_id,
         action="memory:revoke",

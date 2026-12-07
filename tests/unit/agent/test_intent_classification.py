@@ -62,7 +62,7 @@ def test_intent_classification_inquiry_routes_to_search_only():
     assert len(result.get("pending_facts", [])) == 0
 
 
-def test_intent_classification_statement_routes_to_storage():
+def test_intent_classification_statement_routes_to_storage(memory_daemon):
     """Verify a factual statement classifies as should_store_memory=True and routes to storage."""
     mock_llm = MagicMock()
     mock_classifier = MagicMock()
@@ -123,7 +123,7 @@ def test_intent_classification_chitchat_skips_memory():
     assert len(result.get("pending_facts", [])) == 0
 
 
-def test_intent_classification_mixed_decomposes_inquiry_and_info():
+def test_intent_classification_mixed_decomposes_inquiry_and_info(memory_daemon):
     """Verify compound input with BOTH inquiry and info decomposes clauses and triggers both recall and storage."""
     mock_llm = MagicMock()
     mock_classifier = MagicMock()

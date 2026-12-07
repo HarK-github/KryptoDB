@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from kryptodb.core.observability import tracer
 from kryptodb.core.retrieval.hybrid_search import HybridSearchEngine, hybrid_search_engine
+from kryptodb.core.retrieval.query import is_retrospective_query
 from kryptodb.core.retrieval.traversal import MultiHopTraverser, multihop_traverser
 from kryptodb.core.retrieval.ranking import AttributedMemoryResult, PathReranker, path_reranker
 
@@ -61,12 +62,15 @@ class RetrievalService:
             span.set_attribute("tenant_id", tenant_id)
             if self.retriever is not None:
                 from kryptodb.core.context import RequestContext
-                scopes_to_query = [s for s in (active_scopes or ["default"]) if s and s != "*"] or ["default"]
+                # "*" is the caller's explicit, already-authorized request for every scope in the
+                # tenant. It must not be narrowed to "default".
+                all_scopes = "*" in (active_scopes or [])
                 ctx = RequestContext.create(
                     tenant_id=tenant_id,
                     agent_id="retrieval-service",
-                    active_scopes=scopes_to_query,
+                    active_scopes=["*"] if all_scopes else (active_scopes or ["default"]),
                     now=now,
+                    is_system=all_scopes,
                 )
                 return self.retriever.search(
                     query=query,
@@ -76,7 +80,7 @@ class RetrievalService:
                     relevance_cutoff=relevance_cutoff,
                 )
             return self._search_graphrag(
-                query, tenant_id, active_scopes, top_k, max_hops, relevance_cutoff, now
+                query, tenant_id, None if "*" in (active_scopes or []) else active_scopes, top_k, max_hops, relevance_cutoff, now
             )
 
     def _search_graphrag(
@@ -92,7 +96,6 @@ class RetrievalService:
         if not query or not query.strip():
             return []
 
-        import re
         from kryptodb.core.memory.entity_resolution import normalize_entity_name
         from kryptodb.core.settings import settings
 
@@ -128,19 +131,7 @@ class RetrievalService:
         seed_ids = [s["id"] for s in seeds]
         seed_names = [s.get("name") for s in seeds if s.get("name")]
 
-        # Lightweight temporal intent check for retrospective queries
-        retrospective_patterns = [
-            r"\bbefore\b",
-            r"\bpreviously\b",
-            r"\bused to\b",
-            r"\bprior\b",
-            r"\bhistory\b",
-            r"\bhistorical\b",
-            r"\bearlier\b",
-            r"\bpast\b",
-            r"\bformerly\b",
-        ]
-        is_retrospective = any(re.search(pat, query, re.IGNORECASE) for pat in retrospective_patterns)
+        is_retrospective = is_retrospective_query(query)
 
         # 2. Stratified 1-hop & 2-hop traversal with cycle control
         with tracer.start_as_current_span("retrieval.multihop_traversal"):

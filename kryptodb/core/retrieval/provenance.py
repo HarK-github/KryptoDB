@@ -15,6 +15,7 @@ class ProvenanceStep(BaseModel):
     description: Optional[str] = None
     scope: str = "default"
     confidence: float = 1.0
+    status: str = "active"
 
 
 def format_citation(

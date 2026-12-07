@@ -52,8 +52,24 @@ def test_message_endpoint_invokes_graph_with_correct_thread_id():
     assert "agent_response" in data
 
 
-def test_approve_endpoint_resumes_graph():
+def _start_pending_write(thread_id):
+    res = client.post(
+        "/agent/chat",
+        json={
+            "thread_id": thread_id,
+            "agent_id": "agent-1",
+            "user_scope": "CONFIDENTIAL:vault",
+            "message": f"Remember that Alice manages {thread_id}",
+        },
+        headers={"Authorization": "Bearer test-admin-key"},
+    )
+    assert res.status_code == 200
+    assert res.json()["status"] == "pending_approval"
+
+
+def test_approve_endpoint_resumes_graph(memory_daemon):
     thread_id = "test-approve-thread-3"
+    _start_pending_write(thread_id)
     res_appr = client.post(
         "/agent/approve",
         json={"thread_id": thread_id, "approved": True},
@@ -64,8 +80,9 @@ def test_approve_endpoint_resumes_graph():
     assert data["approved"] is True
 
 
-def test_reject_endpoint_resumes_graph():
+def test_reject_endpoint_resumes_graph(memory_daemon):
     thread_id = "test-reject-thread-4"
+    _start_pending_write(thread_id)
     res_rej = client.post(
         "/agent/approve",
         json={"thread_id": thread_id, "approved": False},

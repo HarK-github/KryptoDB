@@ -95,6 +95,10 @@ class MemoryStore(Protocol):
     def get_fact(self, id: str, context: RequestContext) -> Optional[MemoryRecord]:
         ...
 
+    def list_facts(self, context: RequestContext, limit: int = 50, offset: int = 0) -> List[MemoryRecord]:
+        """Active facts visible to the context, newest first."""
+        ...
+
     def find_active_by_subject_predicate(
         self, subject: str, predicate: str, context: RequestContext
     ) -> List[MemoryRecord]:
@@ -108,7 +112,8 @@ class MemoryStore(Protocol):
     ) -> MemoryRecord:
         ...
 
-    def revoke(self, id: str, context: RequestContext) -> None:
+    def revoke(self, id: str, context: RequestContext) -> bool:
+        """Returns False when no active fact with this id is visible to the context."""
         ...
 
     def search_vector(

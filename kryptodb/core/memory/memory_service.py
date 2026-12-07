@@ -33,7 +33,7 @@ class MemoryService:
         entity_summarizer: Optional[EntitySummarizer] = None,
         entity_resolver: Optional[EntityResolver] = None,
     ):
-        # store is injected by the composition root (daemon/app.py:wire_runtime_services).
+        # store is injected by the composition root (bootstrap.py:wire_services).
         # When store=None (module-level singleton at import time), the service is created
         # in an unconfigured state; any method call before wiring will raise RuntimeError.
         self.client = client
@@ -47,7 +47,7 @@ class MemoryService:
         if self.store is None:
             raise RuntimeError(
                 "MemoryService is not configured. "
-                "Call wire_runtime_services() in kryptodb/daemon/app.py before serving requests."
+                "Call wire_services() in kryptodb/bootstrap.py before serving requests."
             )
         return self.store
 
@@ -69,6 +69,22 @@ class MemoryService:
             self.entity_summarizer = entity_summarizer
         if entity_resolver is not None:
             self.entity_resolver = entity_resolver
+
+    @staticmethod
+    def _resolve_write_scope(scope: str, context: RequestContext) -> str:
+        """Returns the scope a fact is stored in, never a different one than was authorized.
+
+        The only inference allowed: a caller that left the scope at "default" but holds exactly
+        one other scope can only have meant that one.
+        """
+        scopes = frozenset(context.active_scopes)
+        if scope != "default" or context.is_system or not scopes or scopes & {"*", "default"}:
+            return scope
+        if len(scopes) == 1:
+            return next(iter(scopes))
+        raise ValueError(
+            f"Scope 'default' is not authorized; choose one of: {', '.join(sorted(scopes))}"
+        )
 
     def _resolve_canonical_entity(self, name: str, context: RequestContext) -> str:
         """Resolve an entity mention via exact match or optional AliasArbiter."""
@@ -129,6 +145,7 @@ class MemoryService:
         bypass_conflict_check: bool = False,
     ) -> MemoryRecord:
         """Core Verb: Propose a fact with validation, quotation check, and conflict supersession."""
+        self._require_store()
         # 1. Enforce write policy and quotation substring check
         validate_proposal(
             subject=subject,
@@ -151,9 +168,7 @@ class MemoryService:
         previous_version_id = None
         status = MemoryStatus.ACTIVE
 
-        effective_scope = scope
-        if scope == "default" and context.active_scopes and "*" not in context.active_scopes:
-            effective_scope = next(iter(context.active_scopes))
+        effective_scope = self._resolve_write_scope(scope, context)
 
         import hashlib
         idempotency_key = hashlib.sha256(
@@ -221,7 +236,7 @@ class MemoryService:
                     "Low-confidence proposal (%s, %s, %s, conf=%.2f) flagged as conflict against %s.",
                     subject, norm_pred, obj, confidence, eval_res.existing_fact_id,
                 )
-                status = MemoryStatus.CONFLICTED if hasattr(MemoryStatus, "CONFLICTED") else MemoryStatus.STAGED
+                status = MemoryStatus.PROPOSED
                 previous_version_id = None
                 version = eval_res.version
 
@@ -229,15 +244,6 @@ class MemoryService:
                 old_id = eval_res.supersede_fact_id
                 previous_version_id = old_id
                 version = eval_res.version
-
-        effective_scope = scope
-        if scope == "default" and context.active_scopes and "*" not in context.active_scopes:
-            effective_scope = next(iter(context.active_scopes))
-
-        import hashlib
-        idempotency_key = hashlib.sha256(
-            f"{context.tenant_id.lower()}:{effective_scope.lower()}:{subject.strip().lower()}:{norm_pred}:{obj.strip().lower()}".encode("utf-8")
-        ).hexdigest()
 
         new_record = MemoryRecord(
             id=f"fact-{uuid.uuid4().hex[:12]}",
@@ -311,7 +317,7 @@ class MemoryService:
 
     def get_memory(self, id: str, context: RequestContext) -> Optional[MemoryRecord]:
         """User control: fetch single memory by id."""
-        return self.store.get_fact(id, context)
+        return self._require_store().get_fact(id, context)
 
     def list_memories(
         self,
@@ -321,17 +327,11 @@ class MemoryService:
         offset: int = 0,
     ) -> List[MemoryRecord]:
         """User control: list memories belonging to the context/user."""
-        # Query active facts across active scopes
-        if hasattr(self.store, "search_fulltext"):
-            items = self.store.search_fulltext("", top_k=limit + offset, context=context)
-            fact_ids = [it.item_id for it in items if it.item_type == "fact"]
-            records = []
-            for fid in fact_ids[offset:offset + limit]:
-                rec = self.store.get_fact(fid, context)
-                if rec:
-                    records.append(rec)
-            return records
-        return []
+        store = self._require_store()
+        if not hasattr(store, "list_facts"):
+            logger.warning("%s does not support listing facts; returning none.", type(store).__name__)
+            return []
+        return store.list_facts(context, limit=limit, offset=offset)
 
     def correct_memory(
         self,
@@ -340,7 +340,7 @@ class MemoryService:
         context: RequestContext,
     ) -> MemoryRecord:
         """User control: correct a fact by superseding it with a new object value."""
-        old_fact = self.store.get_fact(id, context)
+        old_fact = self._require_store().get_fact(id, context)
         if not old_fact:
             raise ValueError(f"Memory with id '{id}' not found or inaccessible.")
 
@@ -362,13 +362,13 @@ class MemoryService:
         self.store.supersede(id, new_fact_id, context)
         return self.store.write_fact(new_record, context)
 
-    def forget_memory(self, id: str, context: RequestContext) -> None:
-        """User control: permanently revoke a single memory."""
-        self.store.revoke(id, context)
+    def forget_memory(self, id: str, context: RequestContext) -> bool:
+        """User control: permanently revoke a single memory. False if it was not found."""
+        return bool(self._require_store().revoke(id, context))
 
     def forget_user(self, user_id: str, context: RequestContext) -> int:
         """User control (GDPR/privacy): permanently revoke all memories and events for a user."""
-        return self.store.revoke_by_user(user_id, context)
+        return self._require_store().revoke_by_user(user_id, context)
 
 
     def supersede_fact(self, old_fact_id: str, tenant_id: str = "default") -> None:
@@ -379,8 +379,7 @@ class MemoryService:
     def revoke_fact(self, fact_id: str, tenant_id: str = "default", context: Optional[RequestContext] = None) -> bool:
         """Revokes a fact respecting the caller's RequestContext scopes (or system context when omitted)."""
         ctx = context or create_system_context(tenant_id=tenant_id)
-        res = self.store.revoke(fact_id, ctx)
-        return True if res is None else bool(res)
+        return self.forget_memory(fact_id, ctx)
 
 
 memory_service = MemoryService()

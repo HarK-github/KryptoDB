@@ -12,12 +12,16 @@ __pycache__/
 .env
 *.secret
 *-keys.json
+*.key
 data/scope-keys.json
 
 # Build and package artifacts
 kryptodb.egg-info/
 dist/
 build/
+# Archives can bundle .env and other secrets
+*.zip
+*.tar.gz
 *.tsbuildinfo
 
 # Runtime, logs, and process IDs

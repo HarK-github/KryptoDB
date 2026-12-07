@@ -6,8 +6,8 @@ and durable checkpointer support.
 
 import kryptodb
 import logging
-import operator
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Annotated, Any, Dict, List, Optional, Union
 import json
@@ -16,7 +16,6 @@ from langchain_core.messages import BaseMessage, HumanMessage, AIMessage, ToolMe
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 import os
-import uuid
 import httpx
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -45,6 +44,17 @@ from kryptodb.core.memory.write_policy import validate_proposal, WritePolicyViol
 from kryptodb.core.memory.rejection_store import record_rejection, is_proposal_rejected
 from kryptodb.core.retrieval.memory_context import format_injected_memory_context, check_grounding
 from kryptodb.core.settings import settings
+from kryptodb.agent_runtime.langgraph.credentials import current_credentials
+from kryptodb.agent_runtime.langgraph.facts import (
+    describe_fact,
+    facts_from_search_hits,
+    find_retraction_targets,
+    memory_event,
+    merge_events,
+    split_by_relevance,
+    stored_facts,
+    tool_outcome,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,10 +62,15 @@ DAEMON_URL = os.environ.get("KRYPTODB_URL", "http://localhost:8000").rstrip("/")
 
 
 def get_agent_id() -> str:
-    return os.environ.get("AGENT_ID", "Agent-1")
+    credentials = current_credentials()
+    return credentials.agent_id if credentials else os.environ.get("AGENT_ID", "Agent-1")
 
 
 def get_api_key() -> str:
+    """The bound run's key, or the process-wide key when the graph runs standalone."""
+    credentials = current_credentials()
+    if credentials:
+        return credentials.api_key
     key_file = os.environ.get("KRYPTODB_API_KEY_FILE")
     if key_file:
         try:
@@ -69,12 +84,26 @@ def get_api_key() -> str:
 
 
 def request_headers() -> dict[str, str]:
-    api_key = get_api_key()
-    headers = {"Authorization": f"Bearer {api_key}"}
+    headers = {"Authorization": f"Bearer {get_api_key()}"}
+    credentials = current_credentials()
+    if credentials:
+        # Honored only for admin keys; agent keys are always pinned to their own tenant.
+        headers["X-Tenant-ID"] = credentials.tenant_id
     session_id = os.environ.get("KRYPTODB_SESSION_ID")
     if session_id:
-        headers["X-KryptoDB-Session"] = session_id
+        headers["X-Session-ID"] = session_id
     return headers
+
+
+def authorized_scopes(state: "AgentState") -> List[str]:
+    """Scopes this run may use; ["*"] for wildcard principals."""
+    credentials = current_credentials()
+    if credentials:
+        return sorted(credentials.scopes)
+    agent = get_agent(state.agent_id)
+    if agent:
+        return list(agent.get("allowed_scopes", []))
+    return [] if is_auto_scope(state.user_scope) else [state.user_scope]
 
 
 @tool
@@ -85,7 +114,6 @@ def query_memory_tool(
     mode: str = "local"
 ) -> str:
     """Retrieve facts from memory substrate."""
-    agent_id = get_agent_id()
     if isinstance(query, dict):
         query_str = query.get("query") or query.get("term") or query.get("keywords") or ""
     elif query is not None:
@@ -93,65 +121,46 @@ def query_memory_tool(
     else:
         query_str = ""
 
-    req_scope = None if requested_scope in ("AUTO", "*", "GLOBAL", "") else requested_scope
-    scopes = [req_scope] if req_scope else ["default", "research", "engineering"]
+    body: Dict[str, Any] = {"query": query_str, "top_k": 10}
+    if not is_auto_scope(requested_scope):
+        body["scopes"] = [requested_scope]  # omitted: the API searches every authorized scope
     try:
         response = httpx.post(
             f"{DAEMON_URL}/v1/memory/search",
             headers=request_headers(),
-            json={
-                "query": query_str,
-                "scopes": scopes,
-                "top_k": 10,
-            },
+            json=body,
             timeout=10.0
         )
-        if response.status_code == 403:
-            return json.dumps({"status": "denied_permission", "facts": []})
-        elif response.status_code == 200:
-            hits = response.json()
-            facts = hits if isinstance(hits, list) else hits.get("facts", [])
-            return json.dumps({"status": "ok", "facts": facts}, indent=2)
-        else:
-            return json.dumps({"status": "not_found", "facts": []})
+        if response.status_code in (401, 403):
+            return json.dumps({"status": "denied_permission", "facts": [], "scope": requested_scope})
+        if response.status_code != 200:
+            return json.dumps({"status": "unavailable", "facts": [], "error": f"HTTP {response.status_code}"})
+        return json.dumps({"status": "ok", "facts": facts_from_search_hits(response.json())}, indent=2)
     except Exception as exc:
+        logger.warning("Memory search failed: %s", exc)
         return json.dumps({"status": "unavailable", "facts": [], "error": str(exc)})
 
 
 @tool
 def propose_fact_tool(
-    subject: Optional[str] = None,
-    predicate: Optional[str] = None,
-    obj: Optional[str] = None,
-    scope: Optional[str] = None,
+    subject: str,
+    predicate: str,
+    obj: str,
+    scope: str = "default",
     description: Optional[str] = None,
-    dataset_id: Optional[str] = None
 ) -> str:
     """Store a factual relationship in the memory substrate."""
-    agent_id = get_agent_id()
-    subj_val = subject or agent_id
-    pred_val = predicate or "HAS_FACT"
-    obj_val = obj or "value"
-    scope_val = scope or "research"
-    fact_payload = {
-        "id": str(uuid.uuid4()),
-        "subject": subj_val,
-        "predicate": pred_val,
-        "object": obj_val,
-        "description": description or f"{subj_val} {pred_val} {obj_val}",
-        "dataset_id": dataset_id,
-    }
     # Strictly route writes through daemon HTTP API (never bypass auth/PolicyEngine)
     try:
         response = httpx.post(
             f"{DAEMON_URL}/v1/memory/propose",
             headers=request_headers(),
             json={
-                "subject": subj_val,
-                "predicate": pred_val,
-                "object": obj_val,
-                "description": description or f"{subj_val} {pred_val} {obj_val}",
-                "scope": scope_val,
+                "subject": subject,
+                "predicate": predicate,
+                "object": obj,
+                "description": description or f"{subject} {predicate} {obj}",
+                "scope": scope,
             },
             timeout=5.0,
         )
@@ -168,38 +177,15 @@ def propose_fact_tool(
 
 
 @tool
-def revoke_fact_tool(
-    fact_id: Optional[str] = None,
-    subject: Optional[str] = None,
-    predicate: Optional[str] = None,
-    scope: Optional[str] = None,
-    reason: Optional[str] = None,
-) -> str:
-    """Revoke or retract a factual relationship from the active memory substrate."""
-    agent_id = get_agent_id()
+def revoke_fact_tool(fact_id: str) -> str:
+    """Revoke a stored fact by its id."""
     # Strictly route revocations through daemon HTTP API (never bypass auth/PolicyEngine)
     try:
-        if fact_id:
-            response = httpx.delete(
-                f"{DAEMON_URL}/v1/memory/{fact_id}",
-                headers=request_headers(),
-                timeout=5.0,
-            )
-        elif subject and predicate:
-            response = httpx.post(
-                f"{DAEMON_URL}/memory/forget",
-                headers=request_headers(),
-                json={
-                    "scope": scope or "research",
-                    "subject": subject,
-                    "predicate": predicate,
-                    "approved": False,
-                },
-                timeout=5.0,
-            )
-        else:
-            return json.dumps({"status": "error", "code": 400, "detail": "fact_id or (subject, predicate) required"})
-
+        response = httpx.delete(
+            f"{DAEMON_URL}/v1/memory/{fact_id}",
+            headers=request_headers(),
+            timeout=5.0,
+        )
         if response.status_code == 200:
             return json.dumps(response.json(), indent=2)
         return json.dumps({
@@ -218,6 +204,8 @@ KRYPTODB_TOOLS = [query_memory_tool, propose_fact_tool, revoke_fact_tool]
 from kryptodb.core.memory.delta_extractor import (
     FactItem,
     FactExtractionPatch,
+    ScopeSelectionError,
+    is_auto_scope,
     resolve_scope_for_content,
     extract_facts_from_messages,
     extract_state_deltas,
@@ -307,6 +295,7 @@ class AgentState(BaseModel):
     messages: Annotated[List[Any], add_messages] = Field(default_factory=list, description="Conversation messages and tool calls")
     user_scope: str = Field(default="AUTO", description="Authorization scope for memory queries/writes (default AUTO for autonomous routing)")
     agent_id: str = Field(default="agent-1", description="Identifier of the executing agent")
+    tenant_id: Optional[str] = Field(default=None, description="Tenant that owns this thread")
     intent: Optional[str] = Field(default=None, description="Classified intent: inquiry, statement, mixed, chitchat, command")
     should_search_memory: bool = Field(default=True, description="Whether to search memory for context")
     should_store_memory: bool = Field(default=False, description="Whether to store durable facts into memory")
@@ -321,7 +310,8 @@ class AgentState(BaseModel):
     rejected_fact_hashes: List[str] = Field(default_factory=list, description="Hashes of rejected fact proposals to prevent re-proposing")
     reasoning_output: Optional[str] = Field(default=None, description="Output/thoughts from reasoning node")
     final_response: Optional[str] = Field(default=None, description="Clean user-facing response from assistant")
-    system_events: Annotated[List[Dict[str, Any]], operator.add] = Field(default_factory=list, description="Internal system and lifecycle commit events")
+    recall_error: Optional[str] = Field(default=None, description="Why memory could not be searched this turn")
+    system_events: Annotated[List[Dict[str, Any]], merge_events] = Field(default_factory=list, description="Internal system and lifecycle commit events")
     status: str = Field(default="initialized", description="Current execution state status")
 
     @field_validator("user_scope")
@@ -493,19 +483,9 @@ def create_recall_node(llm: Optional[Any] = None):
                     latest_user_msg = m.get("content", "")
                     break
 
-            try:
-                agent = get_agent(state.agent_id)
-                allowed_scopes = agent.get("allowed_scopes", []) if agent else ([state.user_scope] if state.user_scope and state.user_scope != "AUTO" else [])
-            except Exception:
-                allowed_scopes = [state.user_scope] if state.user_scope and state.user_scope != "AUTO" else []
-
-            # Autonomous scope resolution: if AUTO or GLOBAL, match keywords or query across all authorized scopes
-            scope_target = state.search_keywords or state.inquiry_text or latest_user_msg
-            if not state.user_scope or state.user_scope.upper() in ("AUTO", "GLOBAL", "*"):
-                matched_scope = resolve_scope_for_content(scope_target, agent_id=state.agent_id, default_scope="AUTO")
-                req_scope = matched_scope if (matched_scope and matched_scope not in ("GLOBAL", "AUTO") and (not allowed_scopes or matched_scope in allowed_scopes)) else None
-            else:
-                req_scope = state.user_scope
+            allowed_scopes = authorized_scopes(state)
+            # None searches every authorized scope; a scope the user named is always honored exactly.
+            req_scope = None if is_auto_scope(state.user_scope) else state.user_scope
 
             # Use LLM-extracted search keywords if available, else inquiry clause, else latest user message
             if state.search_keywords and state.search_keywords.strip():
@@ -539,6 +519,9 @@ def create_recall_node(llm: Optional[Any] = None):
                                 raw_q = args.get("query")
                                 if not raw_q or not isinstance(raw_q, str) or not raw_q.strip() or raw_q in ("{}", "{'query': ''}"):
                                     args["query"] = fallback_query
+                                # The model may narrow automatic routing, never override the user.
+                                if req_scope or args.get("requested_scope") not in allowed_scopes:
+                                    args["requested_scope"] = req_scope
                         return {"messages": [response], "status": "recalling", "recalled_facts": state.recalled_facts, "denied_recalls": []}
                 except Exception as exc:
                     logger.warning("LLM recall/tool-selection call failed: %s", exc)
@@ -560,6 +543,7 @@ def create_recall_node(llm: Optional[Any] = None):
             tool_msgs = [m for m in recent_messages if isinstance(m, ToolMessage) and (m.name == "query_memory_tool" or m.tool_call_id == "call_recall_query")]
             parsed_facts = []
             denials = []
+            recall_error = None
             for tm in tool_msgs:
                 try:
                     payload = json.loads(tm.content) if isinstance(tm.content, str) else tm.content
@@ -567,6 +551,7 @@ def create_recall_node(llm: Optional[Any] = None):
                         if payload.get("status") in ("denied_permission", "denied_inactive"):
                             denials.append(payload)
                         elif payload.get("status") in ("not_found", "unavailable"):
+                            recall_error = payload.get("error")
                             parsed_facts.append({
                                 "subject": state.agent_id,
                                 "predicate": "QUERY",
@@ -590,6 +575,7 @@ def create_recall_node(llm: Optional[Any] = None):
             return {
                 "recalled_facts": _dedupe_facts(combined_facts),
                 "denied_recalls": denials or list(state.denied_recalls or []),
+                "recall_error": recall_error,
                 "status": "recalled"
             }
 
@@ -621,135 +607,32 @@ def denied_handling_node(state: AgentState) -> Dict[str, Any]:
 
 
 def synthesize_graph_answer(latest_msg: str, real_facts: List[Dict[str, Any]]) -> str:
-    """Synthesize clean, natural conversational answers from retrieved facts instead of dumping raw graph triples."""
-    msg_low = latest_msg.lower()
-
-    adj: Dict[str, Dict[str, List[str]]] = {}
-    pred_map: Dict[str, List[tuple[str, str]]] = {}
-
-    primary_subject = "System"
-    for f in real_facts:
-        s = f.get("subject", "System")
-        p = f.get("predicate", "")
-        o = f.get("object", f.get("obj", ""))
-        adj.setdefault(s, {}).setdefault(p, []).append(o)
-        pred_map.setdefault(p, []).append((s, o))
-        if s and s not in ("agent-1", "campus-bot"):
-            primary_subject = s
-
-    answers: List[str] = []
-
-    # 1. Generic multi-hop graph-path trace over retrieved triples
-    if any(w in msg_low for w in ("upstream", "trace", "failure", "dependent", "chain")):
-        start_entity = next((cand for cand in adj if cand.lower() in msg_low), primary_subject)
+    """Answers from retrieved facts without an LLM, stating only what those facts say."""
+    if re.search(r"\b(?:upstream|trace|failure|dependent|chain)\b", latest_msg, re.IGNORECASE):
+        adj: Dict[str, List[Dict[str, Any]]] = {}
+        for f in real_facts:
+            adj.setdefault(f.get("subject", ""), []).append(f)
+        start = next((s for s in adj if s and s.lower() in latest_msg.lower()), None)
+        clauses: List[str] = []
         visited: set = set()
-        chain_clauses: List[str] = []
-        frontier = [start_entity] if start_entity in adj else []
+        frontier = [start] if start else []
         while frontier:
-            cur = frontier.pop(0)
-            if cur in visited:
+            current = frontier.pop(0)
+            if current in visited:
                 continue
-            visited.add(cur)
-            for pred, objs in adj.get(cur, {}).items():
-                for obj_val in objs:
-                    chain_clauses.append(f"{cur} {pred.replace('_', ' ').lower()} {obj_val}")
-                    if obj_val in adj and obj_val not in visited:
-                        frontier.append(obj_val)
-        if chain_clauses:
-            answers.append(f"Tracing graph paths from {start_entity}: " + "; ".join(chain_clauses) + ".")
+            visited.add(current)
+            for f in adj.get(current, []):
+                clauses.append(describe_fact(f))
+                frontier.append(f.get("object", f.get("obj", "")))
+        if clauses:
+            return f"Tracing graph paths from {start}: " + "; ".join(clauses) + "."
 
-    # 2. Architect / Leadership inquiry
-    if any(w in msg_low for w in ("architect", "lead", "who is leading", "who leads")):
-        target_entity = None
-        for cand in adj.keys():
-            if cand.lower() in msg_low:
-                target_entity = cand
-                break
-        if not target_entity:
-            target_entity = primary_subject
-
-        arch_list = adj.get(target_entity, {}).get("LEAD_ARCHITECT", [])
-        if arch_list:
-            answers.append(f"The lead architect for {target_entity} is {arch_list[0]}.")
-        else:
-            arch_pred = pred_map.get("LEAD_ARCHITECT", [])
-            matched = [pair for pair in arch_pred if pair[0].lower() in msg_low or target_entity.lower() in pair[0].lower()]
-            if matched:
-                answers.append(f"The lead architect for {matched[0][0]} is {matched[0][1]}.")
-            else:
-                answers.append(f"There is no lead architect currently on record for {target_entity}.")
-
-    # 3. Database inquiry
-    if any(w in msg_low for w in ("database", "db", "sql", "uses", "engine")):
-        target_entity = None
-        for cand in adj.keys():
-            if cand.lower() in msg_low:
-                target_entity = cand
-                break
-        if not target_entity:
-            target_entity = primary_subject
-
-        db_list = adj.get(target_entity, {}).get("USES", [])
-        if db_list:
-            answers.append(f"{target_entity} uses {db_list[0]} as its primary database.")
-        else:
-            uses_pred = pred_map.get("USES", [])
-            matched = [pair for pair in uses_pred if pair[0].lower() in msg_low or target_entity.lower() in pair[0].lower()]
-            if matched:
-                answers.append(f"{matched[0][0]} uses {matched[0][1]} as its primary database.")
-            else:
-                answers.append(f"No database configuration is currently recorded for {target_entity}.")
-
-    # 4. Connection / Route direct verification (generic over retrieved CONNECTS_TO triples)
-    if any(w in msg_low for w in ("connect", "route", "direct")):
-        conn_pairs = pred_map.get("CONNECTS_TO", [])
-        matched_conns = [
-            f"{s} connects directly to {o}."
-            for s, o in conn_pairs
-            if s.lower() in msg_low or o.lower() in msg_low
-        ]
-        if matched_conns:
-            answers.extend(matched_conns)
-        elif conn_pairs:
-            answers.extend(f"{s} connects directly to {o}." for s, o in conn_pairs)
-        else:
-            answers.append("No active direct connection is recorded in the retrieved facts.")
-
-    # 5. Production Cutover Date
-    if any(w in msg_low for w in ("cutover", "date", "timeline", "when")):
-        cut_list = pred_map.get("PRODUCTION_CUTOVER_DATE", [])
-        if cut_list:
-            answers.append(f"The target production cutover date is scheduled for {cut_list[0][1]}.")
-
-    # 6. Deployment Regions
-    if any(w in msg_low for w in ("region", "cloud", "hosted", "deploy", "where")):
-        dep_list = pred_map.get("DEPLOYED_ON", [])
-        if dep_list:
-            answers.append(f"{dep_list[0][0]} is deployed on {dep_list[0][1]}.")
-
-    # 7. SLA / Latency
-    if any(w in msg_low for w in ("sla", "latency", "speed", "target", "ms")):
-        sla_list = pred_map.get("HAS_SLA", [])
-        if sla_list:
-            answers.append(f"The latency SLA is {sla_list[0][1]}.")
-        else:
-            answers.append(f"No latency SLA is currently recorded for {primary_subject}.")
-
-    # 8. Compliance
-    if any(w in msg_low for w in ("comply", "compliance", "mifid", "standard")):
-        comp_list = pred_map.get("COMPLIES_WITH", [])
-        if comp_list:
-            answers.append(f"{comp_list[0][0]} complies with {comp_list[0][1]}.")
-
-    if not answers:
-        lines = [f"Current parameters on record:"]
-        for s, preds in adj.items():
-            for p, objs in preds.items():
-                label = p.replace("_", " ").title()
-                lines.append(f"• {s} — {label}: {', '.join(objs)}")
-        answers.append("\n".join(lines))
-
-    return " ".join(answers)
+    direct, related = split_by_relevance(latest_msg, real_facts)
+    if direct:
+        return " ".join(f"{describe_fact(f)}." for f in direct)
+    return "Nothing stored answers that directly. Related facts on record:\n" + "\n".join(
+        f"• {describe_fact(f)}" for f in related
+    )
 
 
 def create_reasoning_node(llm: Optional[Any] = None):
@@ -766,19 +649,10 @@ def create_reasoning_node(llm: Optional[Any] = None):
                 latest_msg = m.get("content", "")
                 break
 
-        try:
-            agent = get_agent(state.agent_id)
-            allowed_scopes = agent.get("allowed_scopes", []) if agent else ([state.user_scope] if state.user_scope and state.user_scope != "AUTO" else [])
-        except Exception:
-            allowed_scopes = [state.user_scope] if state.user_scope and state.user_scope != "AUTO" else []
+        allowed_scopes = authorized_scopes(state)
         scopes_str = ", ".join(allowed_scopes) if allowed_scopes else "authorized knowledge partitions"
 
-        real_facts = [
-            f for f in recalled
-            if isinstance(f, dict)
-            and f.get("predicate") not in ("QUERY", "PROCESSED_QUERY")
-            and f.get("subject") != state.agent_id
-        ]
+        real_facts = stored_facts(recalled)
 
         if llm and (real_facts or state.inquiry_text or state.info_text):
             try:
@@ -793,6 +667,14 @@ def create_reasoning_node(llm: Optional[Any] = None):
                         f"The user also shared this new factual information/preference in this turn:\n"
                         f"\"{state.info_text}\"\n"
                         f"Acknowledge this new information and incorporate it while answering their question.\n\n"
+                    )
+                    system_prompt += (
+                        "Saving or removing it happens after your reply and may fail or need approval. "
+                        "Do not say it has been saved, updated, or removed.\n\n"
+                    )
+                if state.recall_error:
+                    system_prompt += (
+                        "Memory could not be searched this turn. Say so; do not claim that nothing is stored.\n\n"
                     )
                 system_prompt += (
                     "Grounding rules (mandatory):\n"
@@ -825,14 +707,14 @@ def create_reasoning_node(llm: Optional[Any] = None):
             w in str(latest_msg).lower() for w in ("forget", "retract", "delete", "revoke")
         )
 
-        if real_facts:
+        is_statement = state.intent in (MessageIntent.STATEMENT.value, "statement")
+        if real_facts and not is_statement:
             reasoning = synthesize_graph_answer(latest_msg, real_facts)
 
-            if state.intent in (MessageIntent.MIXED.value, "mixed") and (state.info_text or latest_msg):
-                if has_retract_intent:
-                    reasoning += f"\n\nI have processed the retraction for: \"{state.info_text or latest_msg}\" and removed it from memory."
-                else:
-                    reasoning += f"\n\nI have also recorded and saved the new information: \"{state.info_text or latest_msg}\"."
+            # The write has not happened yet; its outcome is reported separately as a memory event.
+            if state.intent in (MessageIntent.MIXED.value, "mixed"):
+                verb = "remove" if has_retract_intent else "save"
+                reasoning += f"\n\nRequesting to {verb}: \"{state.info_text or latest_msg}\"."
         else:
             if state.intent in (MessageIntent.CHITCHAT.value, "chitchat"):
                 reasoning = (
@@ -841,15 +723,10 @@ def create_reasoning_node(llm: Optional[Any] = None):
                     f"How can I assist you today?"
                 )
             elif state.intent in (MessageIntent.STATEMENT.value, MessageIntent.MIXED.value, "statement", "mixed"):
-                if has_retract_intent:
-                    reasoning = (
-                        f"I have processed your request to retract/forget: \"{state.info_text or latest_msg}\". "
-                        f"The memory has been removed from active storage."
-                    )
-                else:
-                    reasoning = (
-                        f"I've noted that: \"{state.info_text or latest_msg}\". Processing and saving to graph memory."
-                    )
+                verb = "remove" if has_retract_intent else "save"
+                reasoning = f"Requesting to {verb}: \"{state.info_text or latest_msg}\"."
+            elif state.recall_error:
+                reasoning = "I couldn't search memory just now, so I can't answer that. Please try again."
             else:
                 reasoning = (
                     f"I don't have anything stored about '{latest_msg}' in active partitions ({scopes_str})."
@@ -894,7 +771,24 @@ def create_extraction_node(llm: Optional[Any] = None):
             )
 
         valid_candidates = []
+        events = []
+        allowed_scopes = authorized_scopes(state)
         for fact in extracted_facts:
+            is_retraction = fact.get("predicate") == "REVOKE_FACT" or fact.get("action") == "RETRACT"
+            if not is_auto_scope(state.user_scope):
+                # A scope the user chose is final. A model-suggested one could silently move a
+                # sensitive fact to a scope that skips human approval.
+                fact["scope"] = state.user_scope
+            elif not is_retraction and fact.get("scope") not in allowed_scopes:
+                try:
+                    fact["scope"] = resolve_scope_for_content(
+                        fact.get("quote") or state.info_text or latest_user_msg,
+                        allowed_scopes=allowed_scopes,
+                    )
+                except ScopeSelectionError as exc:
+                    events.append(memory_event("MEMORY_COMMIT", "SCOPE_REQUIRED", fact, detail=str(exc)))
+                    continue
+
             prop_dict = {
                 "subject": fact.get("subject"),
                 "predicate": fact.get("predicate"),
@@ -905,26 +799,31 @@ def create_extraction_node(llm: Optional[Any] = None):
                 logger.info("Dropping previously rejected proposal: %s", prop_dict)
                 continue
 
-            if fact.get("predicate") in ("PROCESSED_QUERY", "REVOKE_FACT") or fact.get("action") == "RETRACT":
-                if fact.get("predicate") == "REVOKE_FACT" or fact.get("action") == "RETRACT":
-                    target_str = str(fact.get("obj") or state.info_text or latest_user_msg).lower()
-                    matched_rf = None
-                    for rf in state.recalled_facts:
-                        if not isinstance(rf, dict):
-                            continue
-                        s = str(rf.get("subject", "")).lower()
-                        p = str(rf.get("predicate", "")).lower().replace("_", " ")
-                        o = str(rf.get("object", rf.get("obj", ""))).lower()
-                        if (s in target_str and (p in target_str or o in target_str)) or (o in target_str and (p in target_str or any(w in target_str for w in ("forget", "retract", "delete", "remove", "revoke")))):
-                            matched_rf = rf
-                            break
-                    if matched_rf:
-                        fact["fact_id"] = matched_rf.get("id")
-                        fact["subject"] = matched_rf.get("subject")
-                        fact["predicate"] = matched_rf.get("predicate")
-                        fact["obj"] = matched_rf.get("object", matched_rf.get("obj"))
-                        fact["scope"] = matched_rf.get("scope", matched_rf.get("permission_scope", state.user_scope))
-                        fact["action"] = "RETRACT"
+            if is_retraction:
+                request_text = str(fact.get("obj") or state.info_text or latest_user_msg)
+                matches = find_retraction_targets(request_text, state.recalled_facts)
+                if len(matches) != 1:
+                    events.append(memory_event(
+                        "MEMORY_REVOKE",
+                        "AMBIGUOUS" if matches else "NOT_FOUND",
+                        {"object": request_text, "scope": state.user_scope},
+                        detail=(
+                            "Matches several facts, so nothing was removed: "
+                            + "; ".join(f"{m['subject']} {m['predicate']} {m['object']}" for m in matches)
+                            if matches else "No stored fact matches this request; nothing was removed."
+                        ),
+                    ))
+                    continue
+                target = matches[0]
+                fact = {
+                    **fact,
+                    "action": "RETRACT",
+                    "fact_id": target["id"],
+                    "subject": target["subject"],
+                    "predicate": target["predicate"],
+                    "obj": target["object"],
+                    "scope": target["scope"],
+                }
                 valid_candidates.append(fact)
                 continue
 
@@ -937,24 +836,15 @@ def create_extraction_node(llm: Optional[Any] = None):
                 valid_candidates.append(fact)
             except WritePolicyViolation as exc:
                 logger.info("Dropping invalid proposal: %s, reasons: %s", fact, exc)
+                events.append(memory_event("MEMORY_COMMIT", "ERROR", fact, detail=str(exc)))
                 continue
 
-        if not valid_candidates:
-            # Guard against synthetic junk facts; only allow if explicitly testing PROCESSED_QUERY
-            if any(isinstance(rf, dict) and rf.get("predicate") == "PROCESSED_QUERY" for rf in state.recalled_facts):
-                candidates = [{
-                    "subject": state.agent_id,
-                    "predicate": "PROCESSED_QUERY",
-                    "obj": f"scope:{state.user_scope}",
-                    "scope": state.user_scope
-                }]
-            else:
-                candidates = []
-        else:
-            candidates = valid_candidates
+        candidates = valid_candidates
 
         all_conflicts = []
         for cand in candidates:
+            if cand.get("action") == "RETRACT":
+                continue  # it removes the matching fact rather than competing with it
             if cand.get("action") in ("SUPERSEDE", "TEMPORAL_SHIFT"):
                 cand["supersedes_existing"] = True
             c_matches = [
@@ -968,6 +858,7 @@ def create_extraction_node(llm: Optional[Any] = None):
         return {
             "pending_facts": candidates,
             "conflicting_facts": all_conflicts,
+            "system_events": events,
             "status": "conflict_detected" if all_conflicts else "extracted"
         }
 
@@ -987,6 +878,7 @@ def conflict_resolution_node(state: AgentState) -> Dict[str, Any]:
     """Conflict Resolution Node: Handles fact collision resolution via supersession parameters."""
     resolved_facts = [dict(f, supersedes_existing=True) for f in state.pending_facts]
     system_event = {
+        "event_id": uuid.uuid4().hex,
         "event_type": "CONFLICT_RESOLUTION",
         "action": "SUPERSEDE",
         "conflicts_count": len(state.conflicting_facts),
@@ -1022,18 +914,13 @@ def create_direct_write_node(llm: Optional[Any] = None):
 
         if not has_propose_res:
             tool_calls = []
+            rejected = []
             for i, fact in enumerate(state.pending_facts):
                 scope = fact.get("scope", state.user_scope)
-                is_retract = fact.get("action") == "RETRACT" or fact.get("predicate") == "REVOKE_FACT"
-                if is_retract:
+                if fact.get("action") == "RETRACT":
                     tool_calls.append({
                         "name": "revoke_fact_tool",
-                        "args": {
-                            "fact_id": fact.get("fact_id") or fact.get("id"),
-                            "subject": fact.get("subject"),
-                            "predicate": fact.get("predicate") if fact.get("predicate") != "REVOKE_FACT" else None,
-                            "scope": scope,
-                        },
+                        "args": {"fact_id": fact["fact_id"]},
                         "id": f"call_revoke_fact_{i}"
                     })
                     continue
@@ -1055,74 +942,82 @@ def create_direct_write_node(llm: Optional[Any] = None):
                         "scope": scope,
                         "candidate_fact": fact
                     })
-
                     if not (isinstance(approval, dict) and approval.get("approved") is True):
-                        record_rejection(
-                            agent_id=state.agent_id,
-                            proposal=prop_dict,
-                            reason="human_reviewer_rejected",
-                        )
-                        rejection_msg = AIMessage(
-                            content=f"Write Rejected: Proposal for sensitive scope '{scope}' was rejected by human reviewer."
-                        )
-                        return {
-                            "messages": [rejection_msg],
-                            "status": "write_rejected",
-                        }
-
-                s = fact.get("subject", state.agent_id)
-                p = fact.get("predicate", "FACT")
-                o = fact.get("obj", f"scope:{scope}")
-                desc = fact.get("description")
+                        rejected.append((fact, prop_dict))
+                        continue
 
                 tool_calls.append({
                     "name": "propose_fact_tool",
                     "args": {
-                        "subject": s,
-                        "predicate": p,
-                        "obj": o,
+                        "subject": fact.get("subject", state.agent_id),
+                        "predicate": fact.get("predicate", "FACT"),
+                        "obj": fact.get("obj", f"scope:{scope}"),
                         "scope": scope,
-                        "description": desc,
+                        "description": fact.get("description"),
                     },
                     "id": f"call_propose_fact_{i}"
                 })
 
-            if not tool_calls:
-                return {"status": "written"}
+            # LangGraph replays this node from the top for each interrupt, matching answers by
+            # position. Recording a rejection inside the loop would skip that interrupt on replay
+            # and shift the remaining answers, so side effects wait until all are resolved.
+            messages_out: List[Any] = []
+            events = []
+            for fact, prop_dict in rejected:
+                record_rejection(agent_id=state.agent_id, proposal=prop_dict, reason="human_reviewer_rejected")
+                events.append(memory_event("MEMORY_COMMIT", "REJECTED", fact, detail="Rejected by human reviewer"))
+                messages_out.append(AIMessage(
+                    content=f"Write Rejected: Proposal for sensitive scope '{prop_dict['scope']}' was rejected by human reviewer."
+                ))
 
-            tool_call_msg = AIMessage(
-                content="",
-                tool_calls=tool_calls
-            )
+            if not tool_calls:
+                return {
+                    "messages": messages_out,
+                    "system_events": events,
+                    "status": "write_rejected" if rejected else "written",
+                }
+
             return {
-                "messages": [tool_call_msg],
+                "messages": messages_out + [AIMessage(content="", tool_calls=tool_calls)],
                 "pending_facts": state.pending_facts,
                 "conflicting_facts": state.conflicting_facts,
+                "system_events": events,
                 "status": "writing"
             }
         else:
             # Dual-channel: record events in system_events, NEVER polluting messages with 'Fact committed:'
+            outcomes = {
+                m.tool_call_id: tool_outcome(m) for m in recent_messages if isinstance(m, ToolMessage)
+            }
             events = []
-            now_iso = datetime.now(timezone.utc).isoformat()
-            for fact in state.pending_facts:
-                is_retract = fact.get("action") == "RETRACT" or fact.get("predicate") == "REVOKE_FACT"
-                s = fact.get("subject", state.agent_id)
-                p = fact.get("predicate", "FACT")
-                o = fact.get("obj", "")
-                events.append({
-                    "event_type": "MEMORY_REVOKE" if is_retract else "MEMORY_COMMIT",
-                    "status": "SUCCESS",
-                    "subject": s,
-                    "predicate": p,
-                    "object": o,
-                    "scope": fact.get("scope", state.user_scope),
-                    "timestamp": now_iso,
-                })
+            failed = False
+            for i, fact in enumerate(state.pending_facts):
+                is_retract = fact.get("action") == "RETRACT"
+                outcome = outcomes.get(f"call_{'revoke' if is_retract else 'propose'}_fact_{i}")
+                if outcome is None:
+                    continue  # rejected, so never sent
+                event_type = "MEMORY_REVOKE" if is_retract else "MEMORY_COMMIT"
+                if outcome.get("status") == "error":
+                    failed = True
+                    events.append(memory_event(event_type, "ERROR", fact, detail=str(outcome.get("detail") or "")))
+                elif is_retract:
+                    events.append(memory_event(event_type, "SUCCESS", fact))
+                else:
+                    # Report the stored record: the API may have resolved names or flagged a conflict
+                    stored = {**fact, **{k: outcome[k] for k in ("id", "subject", "predicate", "scope") if k in outcome}}
+                    stored["obj"] = outcome.get("object", fact.get("obj"))
+                    is_active = outcome.get("status") == "active"
+                    events.append(memory_event(
+                        event_type,
+                        "SUCCESS" if is_active else "CONFLICT",
+                        stored,
+                        detail=None if is_active else "Stored as a conflict; the existing fact is unchanged.",
+                    ))
             return {
                 "system_events": events,
                 "pending_facts": state.pending_facts,
                 "conflicting_facts": state.conflicting_facts,
-                "status": "written"
+                "status": "write_failed" if failed else "written"
             }
 
     return direct_write_node

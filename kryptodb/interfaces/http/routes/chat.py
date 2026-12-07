@@ -13,12 +13,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.identity.authentication import authenticator
 from kryptodb.core.identity.policy import PolicyDeniedError, policy_engine
+from kryptodb.core.memory.delta_extractor import is_auto_scope
 from kryptodb.infrastructure.audit_ledger import audit_ledger
 from kryptodb.interfaces.http.middleware.context import (
     authorize_or_403,
@@ -33,12 +34,8 @@ router = APIRouter(tags=["Agent Chat"])
 
 try:
     from langgraph.types import Command
-    from langgraph.errors import GraphInterrupt
 except ImportError:
     Command = None
-
-    class GraphInterrupt(Exception):  # type: ignore
-        pass
 
 
 # ── Active LLM & Model Registry ─────────────────────────────────────────────
@@ -132,7 +129,7 @@ def get_agent_checkpointer():
 
 class AgentChatRequest(BaseModel):
     agent_id: str
-    user_scope: str = "research"
+    user_scope: str = "AUTO"
     message: str
     thread_id: Optional[str] = None
 
@@ -144,6 +141,116 @@ class AgentApproveRequest(BaseModel):
 
 class ModelConfigChange(BaseModel):
     model: str
+
+
+# ── Agent runs (shared by HTTP, WebSocket and approval) ────────────────────
+
+PENDING_APPROVAL_MESSAGE = (
+    "Pending Human Approval: This memory write involves a sensitive scope and requires human authorization."
+)
+
+
+def _thread_config(thread_id: str) -> Dict[str, Any]:
+    return {"configurable": {"thread_id": thread_id}}
+
+
+def _authorize_thread(context: RequestContext, values: Dict[str, Any], action: str) -> None:
+    """Raises PolicyDeniedError unless the caller may use an existing thread.
+
+    Stricter than PolicyEngine alone, which lets any wildcard-scope key cross tenants: only
+    admins may open another principal's thread, or one that predates tenant tracking.
+    """
+    if not values or context.role == "admin":
+        return
+    owner = (values.get("tenant_id"), values.get("agent_id"))
+    if owner != (context.tenant_id, context.agent_id):
+        audit_ledger.append(
+            actor=context.agent_id,
+            action=action,
+            tenant_id=context.tenant_id,
+            scope=",".join(sorted(context.active_scopes)),
+            outcome="denied",
+            target_id="thread_owner_mismatch",
+        )
+        raise PolicyDeniedError("This chat thread belongs to another agent")
+
+
+def _authorize_turn(
+    context: RequestContext, requested_agent: Optional[str], requested_scope: Optional[str], values: Dict[str, Any]
+) -> tuple[str, str]:
+    """Authorizes one chat message and returns the (agent_id, user_scope) to run it with."""
+    auto = is_auto_scope(requested_scope)
+    policy_engine.authorize(
+        context,
+        "chat:write",
+        target_agent_id=requested_agent or None,
+        target_scopes=None if auto else [requested_scope],
+        audit_ledger=audit_ledger,
+    )
+    _authorize_thread(context, values, "chat:write")
+    # Only admins may speak for another agent; a wildcard-scope key is still one agent.
+    agent_id = requested_agent if (context.role == "admin" and requested_agent) else context.agent_id
+    if values and (values.get("tenant_id"), values.get("agent_id")) != (context.tenant_id, agent_id):
+        # Continuing would hand the earlier conversation to a new owner.
+        raise PolicyDeniedError("This chat thread belongs to another agent; start a new thread")
+    return agent_id, "AUTO" if auto else requested_scope.strip()
+
+
+def _turn_input(message: str, agent_id: str, tenant_id: str, user_scope: str) -> Dict[str, Any]:
+    """Input for a new turn. Per-turn fields are cleared because the checkpointer keeps old values."""
+    from langchain_core.messages import HumanMessage
+
+    return {
+        "messages": [HumanMessage(content=message)],
+        "agent_id": agent_id,
+        "tenant_id": tenant_id,
+        "user_scope": user_scope,
+        "recalled_facts": [],
+        "denied_recalls": [],
+        "pending_facts": [],
+        "conflicting_facts": [],
+        "durable_segments": [],
+        "inquiry_text": None,
+        "info_text": None,
+        "search_keywords": None,
+        "reasoning_output": None,
+        "final_response": None,
+        "recall_error": None,
+        "status": "initialized",
+    }
+
+
+def _run_as(context: RequestContext, api_key: str, agent_id: str, tenant_id: str, fn: Any) -> Any:
+    """Runs fn with the caller's credentials bound. Call inside the worker thread."""
+    from kryptodb.agent_runtime.langgraph.credentials import AgentCredentials, use_credentials
+
+    credentials = AgentCredentials(
+        api_key=api_key,
+        agent_id=agent_id,
+        tenant_id=tenant_id,
+        scopes=frozenset({"*"}) if context.is_system else frozenset(context.active_scopes),
+    )
+    with use_credentials(credentials):
+        return fn()
+
+
+def _pending_approvals(snapshot: Any) -> List[Any]:
+    return [intr.value for task in (snapshot.tasks or ()) for intr in (task.interrupts or ())]
+
+
+def _new_events(before: Dict[str, Any], after: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Write and revoke outcomes recorded since `before`.
+
+    The stored list covers the whole thread and also holds internal routing notes, which are
+    logged before a write is attempted and so must not be presented as results.
+    """
+    seen = {e.get("event_id") for e in before.get("system_events") or []}
+    return [e for e in after.get("system_events") or [] if e["event_type"].startswith("MEMORY_") and e.get("event_id") not in seen]
+
+
+def _bearer_token(request: Request) -> str:
+    """The token require_context has already verified for this request."""
+    return request.headers["authorization"].split(" ", 1)[1].strip()
 
 
 # ── HTTP Endpoints ─────────────────────────────────────────────────────────
@@ -199,161 +306,122 @@ def get_chat_history(thread_id: str, context: RequestContext = Depends(require_c
     authorize_or_403(context, "chat:read", audit_ledger=audit_ledger)
     from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
 
-    config = {"configurable": {"thread_id": thread_id}}
     graph = get_compiled_graph(checkpointer=get_agent_checkpointer())
-
-    state_snapshot = graph.get_state(config)
-    values = state_snapshot.values if state_snapshot and state_snapshot.values else {}
-    owner_agent_id = values.get("agent_id")
-    owner_tenant_id = values.get("tenant_id")
-    if owner_agent_id or owner_tenant_id:
-        authorize_or_403(
-            context,
-            "chat:read",
-            target_tenant=owner_tenant_id,
-            target_agent_id=owner_agent_id,
-            audit_ledger=audit_ledger,
-        )
+    snapshot = graph.get_state(_thread_config(thread_id))
+    values = snapshot.values or {}
+    try:
+        _authorize_thread(context, values, "chat:read")
+    except PolicyDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     messages = []
-    if values and "messages" in values:
-        for m in values["messages"]:
-            role = "user" if type(m).__name__ == "HumanMessage" else "agent"
-            content = m.content if hasattr(m, "content") else str(m)
-            messages.append({"role": role, "content": content})
+    for m in values.get("messages", []):
+        # Tool calls and tool results are internal, not part of the conversation
+        if m.type in ("human", "ai") and m.content:
+            messages.append({"role": "user" if m.type == "human" else "agent", "content": m.content})
 
     return {
         "thread_id": thread_id,
         "messages": messages,
         "status": values.get("status", "idle"),
         "pending_facts": values.get("pending_facts", []),
+        "pending_interrupts": _pending_approvals(snapshot),
     }
 
 
 @router.post("/agent/chat")
-async def agent_chat(req: AgentChatRequest, context: RequestContext = Depends(require_context)):
+async def agent_chat(req: AgentChatRequest, request: Request, context: RequestContext = Depends(require_context)):
     """Invoke or continue conversation with the KryptoDB Agent Graph."""
-    authorize_or_403(
-        context,
-        "chat:write",
-        target_agent_id=req.agent_id,
-        target_scopes=[req.user_scope],
-        audit_ledger=audit_ledger,
-    )
     from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
-    from langchain_core.messages import HumanMessage, AIMessage
 
-    thread_id = req.thread_id or f"session_{uuid.uuid4().hex[:6]}"
-    config = {"configurable": {"thread_id": thread_id}}
+    thread_id = req.thread_id or f"session_{uuid.uuid4().hex}"
+    config = _thread_config(thread_id)
+    graph = get_compiled_graph(llm=get_active_llm(), checkpointer=get_agent_checkpointer())
 
-    llm = get_active_llm()
-    graph = get_compiled_graph(llm=llm, checkpointer=get_agent_checkpointer())
+    before = await asyncio.to_thread(graph.get_state, config)
+    try:
+        agent_id, user_scope = _authorize_turn(context, req.agent_id, req.user_scope, before.values)
+    except PolicyDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if _pending_approvals(before):
+        # New input would discard the paused write without anyone deciding on it
+        raise HTTPException(status_code=409, detail="A memory write in this thread is waiting for approval.")
 
-    input_state = {
-        "messages": [HumanMessage(content=req.message)],
-        "agent_id": req.agent_id if context.is_system else context.agent_id,
-        "tenant_id": context.tenant_id,
-        "user_scope": req.user_scope,
+    turn = _turn_input(req.message, agent_id, context.tenant_id, user_scope)
+    try:
+        await asyncio.to_thread(
+            _run_as, context, _bearer_token(request), agent_id, context.tenant_id,
+            lambda: graph.invoke(turn, config=config),
+        )
+        after = await asyncio.to_thread(graph.get_state, config)
+    except Exception as exc:
+        logger.exception("Error in agent_chat")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    values = after.values
+    pending = _pending_approvals(after)
+    return {
+        "thread_id": thread_id,
+        "status": "pending_approval" if pending else values.get("status", "completed"),
+        "agent_response": (
+            values.get("final_response")
+            or values.get("reasoning_output")
+            or (PENDING_APPROVAL_MESSAGE if pending else _last_agent_text(values))
+        ),
+        "reasoning": values.get("reasoning_output"),
+        "recalled_facts": values.get("recalled_facts", []),
+        "denied_recalls": values.get("denied_recalls", []),
+        "pending_facts": values.get("pending_facts", []),
+        "system_events": _new_events(before.values, values),
+        "pending_interrupts": pending,
     }
 
-    try:
-        res = await asyncio.to_thread(graph.invoke, input_state, config=config)
-        state_snapshot = await asyncio.to_thread(graph.get_state, config)
 
-        pending_interrupts = []
-        if state_snapshot.tasks:
-            for task in state_snapshot.tasks:
-                if hasattr(task, "interrupts") and task.interrupts:
-                    for intr in task.interrupts:
-                        pending_interrupts.append(intr.value if hasattr(intr, "value") else str(intr))
-
-        last_msg = ""
-        if res.get("messages"):
-            for m in reversed(res["messages"]):
-                if isinstance(m, AIMessage) or (isinstance(m, dict) and m.get("role") == "assistant"):
-                    txt = m.content if hasattr(m, "content") else (m.get("content") if isinstance(m, dict) else str(m))
-                    if txt and not txt.startswith("Fact committed:") and not txt.startswith("Conflict Resolution:"):
-                        last_msg = txt
-                        break
-
-        final_resp = res.get("final_response") or res.get("reasoning_output") or last_msg
-
-        return {
-            "thread_id": thread_id,
-            "status": res.get("status", "completed"),
-            "agent_response": final_resp,
-            "reasoning": res.get("reasoning_output"),
-            "recalled_facts": res.get("recalled_facts", []),
-            "denied_recalls": res.get("denied_recalls", []),
-            "pending_facts": res.get("pending_facts", []),
-            "system_events": res.get("system_events", []),
-            "pending_interrupts": pending_interrupts,
-        }
-    except GraphInterrupt:
-        state_snapshot = await asyncio.to_thread(graph.get_state, config)
-        pending_interrupts = []
-        if state_snapshot.tasks:
-            for task in state_snapshot.tasks:
-                if hasattr(task, "interrupts") and task.interrupts:
-                    for intr in task.interrupts:
-                        pending_interrupts.append(intr.value if hasattr(intr, "value") else str(intr))
-
-        return {
-            "thread_id": thread_id,
-            "status": "pending_approval",
-            "agent_response": "Pending Human Approval: This memory write involves a sensitive scope and requires human authorization.",
-            "pending_interrupts": pending_interrupts,
-            "pending_facts": state_snapshot.values.get("pending_facts", []) if state_snapshot.values else [],
-        }
-    except Exception as exc:
-        logger.error("Error in agent_chat: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+def _last_agent_text(values: Dict[str, Any]) -> str:
+    return next((m.content for m in reversed(values.get("messages", [])) if m.type == "ai" and m.content), "")
 
 
 @router.post("/agent/approve")
-async def agent_approve(req: AgentApproveRequest, context: RequestContext = Depends(require_admin_context)):
+async def agent_approve(
+    req: AgentApproveRequest, request: Request, context: RequestContext = Depends(require_admin_context)
+):
     """Resume agent execution following HITL write approval or rejection."""
+    if context.role != "admin":
+        # require_admin_context also admits wildcard-scope agent keys, which must not approve writes
+        raise HTTPException(status_code=403, detail="Approving memory writes requires an admin key")
+    if Command is None:
+        raise HTTPException(status_code=500, detail="LangGraph is not available")
     from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
 
-    config = {"configurable": {"thread_id": req.thread_id}}
+    config = _thread_config(req.thread_id)
     graph = get_compiled_graph(checkpointer=get_agent_checkpointer())
 
+    before = await asyncio.to_thread(graph.get_state, config)
+    if not _pending_approvals(before):
+        raise HTTPException(status_code=409, detail="No memory write in this thread is waiting for approval.")
+
+    # The write runs with the approver's key, in the tenant that owns the thread
+    owner_tenant = before.values.get("tenant_id") or context.tenant_id
     try:
-        if Command is None:
-            raise HTTPException(status_code=500, detail="LangGraph is not available")
-        res = await asyncio.to_thread(graph.invoke, Command(resume={"approved": req.approved}), config=config)
-
-        last_msg = ""
-        if res.get("messages"):
-            m = res["messages"][-1]
-            last_msg = m.content if hasattr(m, "content") else str(m)
-
-        return {
-            "thread_id": req.thread_id,
-            "status": res.get("status", "completed"),
-            "agent_response": last_msg or res.get("reasoning_output"),
-            "approved": req.approved,
-            "pending_facts": res.get("pending_facts", []),
-        }
-    except GraphInterrupt:
-        state_snapshot = await asyncio.to_thread(graph.get_state, config)
-        pending_interrupts = []
-        if state_snapshot.tasks:
-            for task in state_snapshot.tasks:
-                if hasattr(task, "interrupts") and task.interrupts:
-                    for intr in task.interrupts:
-                        pending_interrupts.append(intr.value if hasattr(intr, "value") else str(intr))
-
-        return {
-            "thread_id": req.thread_id,
-            "status": "pending_approval",
-            "agent_response": "Pending Human Approval: This memory write involves a sensitive scope and requires human authorization.",
-            "pending_interrupts": pending_interrupts,
-            "pending_facts": state_snapshot.values.get("pending_facts", []) if state_snapshot.values else [],
-        }
+        await asyncio.to_thread(
+            _run_as, context, _bearer_token(request), before.values["agent_id"], owner_tenant,
+            lambda: graph.invoke(Command(resume={"approved": req.approved}), config=config),
+        )
+        after = await asyncio.to_thread(graph.get_state, config)
     except Exception as exc:
-        logger.error("Error in agent_approve: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.exception("Error in agent_approve")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    pending = _pending_approvals(after)
+    return {
+        "thread_id": req.thread_id,
+        "status": "pending_approval" if pending else after.values.get("status", "completed"),
+        "agent_response": PENDING_APPROVAL_MESSAGE if pending else _last_agent_text(after.values),
+        "approved": req.approved,
+        "pending_facts": after.values.get("pending_facts", []),
+        "system_events": _new_events(before.values, after.values),
+        "pending_interrupts": pending,
+    }
 
 
 # ── WebSocket Streaming ────────────────────────────────────────────────────
@@ -374,25 +442,19 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
 
     from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
 
-    config = {"configurable": {"thread_id": thread_id}}
-    llm = get_active_llm()
-    graph = get_compiled_graph(llm=llm, checkpointer=get_agent_checkpointer())
+    from kryptodb.agent_runtime.langgraph.facts import stored_facts
+
+    config = _thread_config(thread_id)
 
     try:
         while True:
             data = await websocket.receive_json()
-            user_msg = data.get("message", "")
-            requested_agent = data.get("agent_id")
-            default_scope = sorted(ws_context.active_scopes)[0] if ws_context.active_scopes and "*" not in ws_context.active_scopes else "research"
-            requested_scope = data.get("user_scope") or default_scope
-
+            # Rebuilt per message so a model switch applies to connections that are already open
+            graph = get_compiled_graph(llm=get_active_llm(), checkpointer=get_agent_checkpointer())
+            before = await asyncio.to_thread(graph.get_state, config)
             try:
-                effective_scopes = policy_engine.authorize(
-                    ws_context,
-                    "chat:write",
-                    target_agent_id=requested_agent if (requested_agent and not ws_context.is_system) else None,
-                    target_scopes=[requested_scope],
-                    audit_ledger=audit_ledger,
+                agent_id, user_scope = _authorize_turn(
+                    ws_context, data.get("agent_id"), data.get("user_scope"), before.values
                 )
             except PolicyDeniedError as exc:
                 await websocket.send_json({
@@ -401,24 +463,20 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                     "detail": str(exc),
                 })
                 continue
+            if _pending_approvals(before):
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "A memory write in this thread is waiting for approval. "
+                               "An admin must approve or reject it before you continue here.",
+                })
+                continue
 
-            bound_agent_id = requested_agent if (ws_context.is_system and requested_agent) else ws_context.agent_id
-            bound_scope = effective_scopes[0] if effective_scopes else requested_scope
-            os.environ["AGENT_ID"] = bound_agent_id
-            if token:
-                os.environ["KRYPTODB_API_KEY"] = token
-
-            from langchain_core.messages import HumanMessage
-            input_state = {
-                "messages": [HumanMessage(content=user_msg)],
-                "agent_id": bound_agent_id,
-                "tenant_id": ws_context.tenant_id,
-                "user_scope": bound_scope,
-            }
+            turn = _turn_input(data.get("message", ""), agent_id, ws_context.tenant_id, user_scope)
 
             try:
                 events = await asyncio.to_thread(
-                    lambda: list(graph.stream(input_state, config, stream_mode=["messages", "updates"]))
+                    _run_as, ws_context, token, agent_id, ws_context.tenant_id,
+                    lambda: list(graph.stream(turn, config, stream_mode=["messages", "updates"])),
                 )
                 for mode, payload in events:
                     if mode == "messages":
@@ -436,6 +494,8 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                         })
                     elif mode == "updates":
                         for node_name, state_update in payload.items():
+                            if node_name == "__interrupt__":
+                                continue  # reported below from the saved state
                             if node_name == "intent_classifier" and isinstance(state_update, dict):
                                 intent_val = state_update.get("intent", "inquiry")
                                 should_search = state_update.get("should_search_memory", True)
@@ -467,7 +527,7 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                                                 "type": "agent_status",
                                                 "status": f"Calling tool `{tc.get('name')}` with args: {args_str}",
                                             })
-                                if node_name in ("reasoning_node", "denied_handling", "direct_write_node"):
+                                if node_name in ("reasoning_node", "denied_handling"):
                                     update_messages = state_update.get("messages") or []
                                     if not isinstance(update_messages, (list, tuple)):
                                         update_messages = [update_messages]
@@ -487,27 +547,32 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                                                 "is_chunk": False,
                                             })
                                             break
-                                if state_update.get("denied_recalls"):
+                                # Later nodes echo these fields, so report them once, from the recall step
+                                recalled = stored_facts(state_update.get("recalled_facts") or [])
+                                if node_name == "recall_node" and state_update.get("denied_recalls"):
+                                    denial = state_update["denied_recalls"][0]
                                     await websocket.send_json({
                                         "type": "denial_event",
-                                        "scope": state_update["denied_recalls"][0].get("scope", bound_scope),
-                                        "reason": state_update["denied_recalls"][0].get("status", "no_key"),
+                                        "scope": denial.get("scope") or user_scope,
+                                        "reason": denial.get("status", "no_key"),
                                     })
-                                elif state_update.get("recalled_facts"):
+                                elif node_name == "recall_node" and recalled:
                                     await websocket.send_json({
                                         "type": "recall_event",
-                                        "count": len(state_update["recalled_facts"]),
-                                        "scope": state_update["recalled_facts"][0].get("scope", bound_scope),
+                                        "count": len(recalled),
+                                        "scope": ", ".join(sorted({f.get("scope") or user_scope for f in recalled})),
                                     })
+                after = await asyncio.to_thread(graph.get_state, config)
+                for event in _new_events(before.values, after.values):
+                    await websocket.send_json({"type": "memory_event", "event": event})
+                for approval in _pending_approvals(after):
+                    await websocket.send_json({
+                        "type": "pending_approval",
+                        "status": "pending_approval",
+                        "reason": approval["reason"],
+                        "fact": approval["candidate_fact"],
+                    })
                 await websocket.send_json({"type": "done"})
-            except GraphInterrupt as gi:
-                payload = gi.args[0] if gi.args and isinstance(gi.args[0], dict) else {}
-                await websocket.send_json({
-                    "type": "pending_approval",
-                    "status": "pending_approval",
-                    "reason": payload.get("reason", "high_sensitivity_write_approval_required"),
-                    "fact": payload.get("candidate_fact"),
-                })
             except Exception as exc:
                 logger.exception("Chat stream failed for thread %s", thread_id)
                 await websocket.send_json({

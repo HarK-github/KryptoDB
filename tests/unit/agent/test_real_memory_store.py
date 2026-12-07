@@ -25,7 +25,7 @@ def test_structured_fact_extraction():
     assert first_fact["scope"] == "RESEARCH:malware"
 
 
-def test_graph_execution():
+def test_graph_execution(memory_daemon):
     """Verify end-to-end graph execution without custom store."""
     graph = get_compiled_graph()
 

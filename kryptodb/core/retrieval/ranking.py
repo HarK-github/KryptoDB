@@ -168,6 +168,7 @@ class PathReranker:
                     description=e.get("description"),
                     scope=e.get("scope", "default"),
                     confidence=float(e.get("confidence", 1.0)),
+                    status=e.get("status") or "active",
                 )
                 for e in path_edges
             ]

@@ -6,6 +6,11 @@ import json
 import logging
 import os
 from typing import List, Optional
+
+from dotenv import load_dotenv
+
+load_dotenv()  # before the kryptodb imports below, which read their settings on import
+
 try:
     from fastmcp import FastMCP
 except ImportError:
@@ -14,13 +19,13 @@ except ImportError:
             self.name = name
         def tool(self):
             return lambda fn: fn
-        def run(self):
+        def run(self, **kwargs):
             raise RuntimeError("fastmcp is required to run the MCP server")
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.episodic.events import record_event as core_record_event
 from kryptodb.core.identity import authenticator, policy_engine, session_manager
-from kryptodb.core.identity.policy import PolicyDeniedError
+from kryptodb.core.identity.policy import PolicyDeniedError, searchable_scopes
 from kryptodb.core.memory.memory_service import memory_service
 from kryptodb.core.retrieval.service import retrieval_service
 from kryptodb.infrastructure.audit_ledger import audit_ledger
@@ -35,6 +40,7 @@ DEFAULT_SESSION_ID = "mcp-default-session"
 def _get_mcp_context(
     session_id: Optional[str] = None,
     api_key: Optional[str] = None,
+    apply_session_limit: bool = True,
 ) -> RequestContext:
     """Fail-closed RequestContext builder for MCP tools.
 
@@ -53,24 +59,20 @@ def _get_mcp_context(
     is_admin = bool(claims.get("is_admin", False))
     token_scopes = list(claims.get("scopes") or [])
 
-    # Intersect any session-narrowed scopes against token scopes (never escalate)
-    ctx_meta = session_manager.get_or_create(sid)
-    session_scopes = list(getattr(ctx_meta, "active_scopes", []) or [])
-    if session_scopes:
-        if is_admin or "*" in token_scopes:
-            effective_scopes = session_scopes
-        else:
-            narrowed = [s for s in session_scopes if s in token_scopes]
-            effective_scopes = narrowed if narrowed else token_scopes
-    else:
+    # A session limit only ever removes scopes. An empty result stays empty and is denied later.
+    wildcard = is_admin or "*" in token_scopes
+    limit = session_manager.narrowed_scopes(sid) if apply_session_limit else None
+    if limit is None:
         effective_scopes = token_scopes
+    else:
+        effective_scopes = sorted(limit if wildcard else limit & set(token_scopes))
 
     return RequestContext.create(
         tenant_id=str(claims.get("tenant_id") or "default"),
         agent_id=str(claims.get("agent_id") or "agent-1"),
         session_id=sid,
         active_scopes=effective_scopes,
-        is_system=is_admin or ("*" in token_scopes),
+        is_system=wildcard and limit is None,
         role=str(claims.get("role") or ("admin" if is_admin else "writer")),
         permissions=list(claims.get("permissions") or []),
     )
@@ -118,6 +120,7 @@ def propose_memory(
             "subject": record.subject,
             "predicate": record.predicate,
             "object": record.object,
+            "scope": record.scope,
             "version": record.version,
             "previous_version_id": record.previous_version_id,
         }, indent=2)
@@ -147,7 +150,7 @@ def query_memory(
         results = retrieval_service.search(
             query=query,
             tenant_id=context.tenant_id,
-            active_scopes=effective_scopes,
+            active_scopes=searchable_scopes(effective_scopes),
             top_k=top_k,
             max_hops=max_hops,
             now=context.now,
@@ -164,10 +167,13 @@ def query_memory(
                 "hops": r.hops,
                 "citation": r.citation_tag,
                 "provenance_chain": provenance,
+                "fact_ids": [s.edge_id for s in r.provenance_path],
             })
         return json.dumps(output, indent=2)
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
 
 @mcp.tool()
@@ -195,6 +201,8 @@ def list_memories(
         ], indent=2)
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
 
 @mcp.tool()
@@ -230,7 +238,8 @@ def forget_memory(
     try:
         context = _get_mcp_context(session_id)
         policy_engine.authorize(context, "memory:revoke", audit_ledger=audit_ledger)
-        memory_service.forget_memory(id=id, context=context)
+        if not memory_service.forget_memory(id=id, context=context):
+            return json.dumps({"status": "not_found", "id": id})
         audit_ledger.append(
             actor=context.agent_id,
             action="mcp:forget_memory",
@@ -242,6 +251,8 @@ def forget_memory(
         return json.dumps({"status": "revoked", "id": id})
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
 
 @mcp.tool()
@@ -268,6 +279,8 @@ def record_event(
         return json.dumps({"status": "recorded", "event_id": ev.id, "session_id": ev.session_id})
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
 
 # Backward-compatible aliases
@@ -313,24 +326,30 @@ def recall(
 
 @mcp.tool()
 def session_activate(scopes: List[str]) -> str:
-    """Narrows active session scopes within the authenticated token's allowed scopes."""
+    """Limits this session to the given scopes plus "default", within the token's allowed scopes.
+
+    An empty list removes the limit.
+    """
     try:
-        context = _get_mcp_context(DEFAULT_SESSION_ID)
+        # Checked against the token, not the current limit, so a session can switch scopes
+        context = _get_mcp_context(apply_session_limit=False)
         allowed = policy_engine.authorize(context, "memory:read", target_scopes=scopes, audit_ledger=audit_ledger)
-        ctx = session_manager.activate_scopes(DEFAULT_SESSION_ID, allowed or scopes)
+        session_manager.narrow(context.session_id, ["default", *allowed] if scopes else None)
         return json.dumps({
-            "session_id": ctx.session_id,
-            "active_scopes": list(ctx.active_scopes),
+            "session_id": context.session_id,
+            "active_scopes": sorted(_get_mcp_context().active_scopes),
         }, indent=2)
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
 
 
 @mcp.tool()
 def session_show() -> str:
     """Shows the authenticated identity and active scopes of the MCP session."""
     try:
-        context = _get_mcp_context(DEFAULT_SESSION_ID)
+        context = _get_mcp_context()
         return json.dumps({
             "session_id": context.session_id,
             "tenant_id": context.tenant_id,
@@ -340,9 +359,19 @@ def session_show() -> str:
         }, indent=2)
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+
+def main() -> None:
+    """Runs the stdio server. stdout carries the protocol, so all logging stays on stderr."""
+    from kryptodb.bootstrap import start_runtime
+
+    # Policy files may define the key used here, so wiring comes before the fail-closed check
+    start_runtime(connect_retries=3)
+    _get_mcp_context()
+    mcp.run(show_banner=False)
 
 
 if __name__ == "__main__":
-    # Fail closed on startup if KRYPTODB_API_KEY is missing or invalid
-    _get_mcp_context(DEFAULT_SESSION_ID)
-    mcp.run()
+    main()

@@ -31,23 +31,20 @@ def test_access_denial_gating():
     assert "Access Denied" in last_msg.content
 
 
-def test_conflict_resolution_gating():
+def test_conflict_resolution_gating(memory_daemon):
     """Verify routing to conflict_resolution_node on Subject+Predicate collision."""
     graph = get_compiled_graph()
 
-    # Pre-populate recalled_facts with an existing fact matching subject & predicate
-    recalled = [{
-        "subject": "malware-detector",
-        "predicate": "PROCESSED_QUERY",
-        "object": "scope:GLOBAL",
-        "scope": "GLOBAL"
+    # An existing fact in memory with the same subject & predicate
+    memory_daemon.facts = [{
+        "edge_id": "fact-old", "source": "Alice", "predicate": "WORKS_FOR", "target": "Acme",
+        "scope": "GLOBAL", "confidence": 1.0,
     }]
 
     initial_state = {
-        "messages": [HumanMessage(content="Update active status")],
+        "messages": [HumanMessage(content="Alice works for Globex")],
         "user_scope": "GLOBAL",
         "agent_id": "malware-detector",
-        "recalled_facts": recalled
     }
 
     result = graph.invoke(initial_state)
@@ -58,7 +55,7 @@ def test_conflict_resolution_gating():
     assert len(result["pending_facts"]) > 0
 
 
-def test_normal_gated_flow():
+def test_normal_gated_flow(memory_daemon):
     """Verify end-to-end execution without access denials or conflicts."""
     graph = get_compiled_graph()
 

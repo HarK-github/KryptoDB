@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from kryptodb.core.context import RequestContext
+from kryptodb.core.identity.policy import searchable_scopes
 from kryptodb.core.memory import MemoryRecord, memory_service
 from kryptodb.core.retrieval import AttributedMemoryResult, retrieval_service
 from kryptodb.infrastructure.audit_ledger import audit_ledger
@@ -44,7 +45,7 @@ async def search_memory(
     results = retrieval_service.search(
         query=req.query,
         tenant_id=context.tenant_id,
-        active_scopes=effective_scopes,
+        active_scopes=searchable_scopes(effective_scopes),
         top_k=req.top_k,
         max_hops=req.max_hops,
         now=context.now,

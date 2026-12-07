@@ -190,16 +190,19 @@ cd KryptoDB
 cp .env.example .env
 ```
 
-Ensure your `.env` contains your Neo4j credentials and LLM configuration:
+Set `KRYPTODB_ADMIN_API_KEY` in `.env`; the daemon refuses to start without it:
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key, for example:
 ```ini
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USER=neo4j
-NEO4J_PASSWORD=password
-REDIS_URL=redis://localhost:6379/0
-# Fail-closed administrative master key (mandatory; server refuses startup if unset)
-KRYPTODB_ADMIN_API_KEY=<generate-with-python-secrets-token-urlsafe-32>
-GEMINI_API_KEY=your_gemini_api_key
 LLM_MODEL=gemini-2.5-flash-lite
+GEMINI_API_KEY=your_gemini_api_key
+```
+
+Start Neo4j:
+```bash
+docker compose up -d neo4j
 ```
 
 ### 3. Start the Backend Daemon
@@ -300,20 +303,24 @@ KryptoDB provides a first-class FastMCP server for direct tool-use by LLM agents
 
 ### Available MCP Tools
 
-* **`propose_memory(subject: str, predicate: str, target: str, scope: str = 'default', confidence: float = 1.0, quotation: str = None, episode_id: str = None)`**
-  Proposes a candidate fact. Validates quote substring against conversation history, enforces cardinality (`ONE` vs `MANY`), and resolves conflicts.
-* **`query_memory(query: str, max_hops: int = 2, top_k: int = 5)`**
-  Executes hybrid vector + BM25 search with cycle-safe 2-hop traversal and returns attributed memories with causal provenance paths and citation tags.
-* **`list_memories(subject: str = None, predicate: str = None, target: str = None, limit: int = 50)`**
-  Lists active memories matching criteria within the authorized tenant and scope.
-* **`correct_memory(fact_id: str, new_target: str, confidence: float = 1.0, reason: str = None)`**
+* **`propose_memory(subject, predicate, obj, description=None, scope="default", confidence=1.0, source_event_id=None, quote_substring=None, session_id=None)`**
+  Stores a fact. Validates the quote against the source event, enforces cardinality (`ONE` vs `MANY`), and resolves conflicts.
+* **`query_memory(query, max_hops=2, top_k=5, requested_scope=None, session_id=None)`**
+  Hybrid vector + BM25 search with cycle-safe 2-hop traversal. Returns provenance paths, citation tags, and fact ids.
+* **`list_memories(limit=20, offset=0, session_id=None)`**
+  Lists active memories in the authorized tenant and scopes, newest first.
+* **`correct_memory(id, new_value, session_id=None)`**
   Supersedes an existing fact with a corrected value.
-* **`forget_memory(fact_id: str, reason: str = None)`**
-  Soft-revokes a memory fact.
-* **`record_event(role: str, content: str, session_id: str = 'default')`**
+* **`forget_memory(id, session_id=None)`**
+  Soft-revokes a fact. Returns `not_found` if no active fact with that id is visible to the key.
+* **`record_event(session_id, role, content, scope="default")`**
   Records an episodic conversation turn into the event store.
+* **`session_activate(scopes)`** / **`session_show()`**
+  Limits the session to the given scopes plus `default`, never beyond the key's own (an empty list removes the limit) / shows the current identity.
 
 ### Client Configuration
+
+Neo4j must be running; the daemon need not be. `--directory` matters because `.env` and the API-key database are found relative to the repository. The agent identity, tenant, and scopes come from `KRYPTODB_API_KEY`.
 
 #### Claude Desktop (`claude_desktop_config.json`)
 ```json
@@ -323,12 +330,13 @@ KryptoDB provides a first-class FastMCP server for direct tool-use by LLM agents
       "command": "uv",
       "args": [
         "run",
+        "--directory",
+        "/absolute/path/to/KryptoDB",
         "python",
         "-m",
         "kryptodb.interfaces.mcp.server"
       ],
       "env": {
-        "AGENT_ID": "Agent-1",
         "KRYPTODB_API_KEY": "<YOUR_API_KEY>",
         "NEO4J_URI": "bolt://localhost:7687",
         "NEO4J_USER": "neo4j",
@@ -345,9 +353,8 @@ KryptoDB provides a first-class FastMCP server for direct tool-use by LLM agents
   "mcpServers": {
     "kryptodb": {
       "command": "uv",
-      "args": ["run", "python", "-m", "kryptodb.interfaces.mcp.server"],
+      "args": ["run", "--directory", "/absolute/path/to/KryptoDB", "python", "-m", "kryptodb.interfaces.mcp.server"],
       "env": {
-        "AGENT_ID": "cursor-agent",
         "KRYPTODB_API_KEY": "<YOUR_API_KEY>"
       }
     }

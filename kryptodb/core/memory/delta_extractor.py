@@ -10,7 +10,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
@@ -45,30 +45,58 @@ class FactExtractionPatch(BaseModel):
     facts: List[FactItem] = Field(default_factory=list, description="List of extracted candidate facts")
 
 
+class ScopeSelectionError(ValueError):
+    """Raised when automatic routing cannot pick a write scope without guessing."""
+
+
+def is_auto_scope(scope: Optional[str]) -> bool:
+    """True when the caller asked for automatic routing instead of naming a scope."""
+    return not scope or scope.strip().upper() in ("", "AUTO", "*")
+
+
 def resolve_scope_for_content(
     content: str,
     agent_id: str = "agent-1",
     default_scope: str = "AUTO",
-    allowed_scopes: Optional[List[str]] = None,
+    allowed_scopes: Optional[Iterable[str]] = None,
 ) -> str:
-    """Infers the target knowledge graph partition scope from content without external service coupling."""
+    """Infers the target scope from content.
+
+    With allowed_scopes, the result is always one of them ("*" allows any) and an ambiguous
+    choice raises ScopeSelectionError. Without it, no authorization is applied.
+    """
     if default_scope and default_scope not in ("AUTO", "GLOBAL", "*"):
         return default_scope
 
-    lower_c = content.lower()
-    proj_match = re.search(r"\bproject\s+([a-zA-Z0-9_-]+)\b", lower_c)
-    if proj_match:
-        return f"PROJECT:{proj_match.group(1).lower()}"
+    proj_match = re.search(r"\bproject\s+([a-zA-Z0-9_-]+)\b", content, re.IGNORECASE)
+    project_scope = f"PROJECT:{proj_match.group(1).lower()}" if proj_match else None
 
-    if allowed_scopes:
-        for s in allowed_scopes:
-            clean_name = s.split(":")[-1].lower().replace("-", " ").replace("_", " ")
-            parts = clean_name.split()
-            if clean_name in lower_c or any(len(p) > 3 and p in lower_c for p in parts):
-                return s
-        return allowed_scopes[0]
+    if allowed_scopes is None:
+        return project_scope or "GLOBAL"
 
-    return default_scope if default_scope not in ("AUTO", "GLOBAL", "*") else "GLOBAL"
+    allowed = sorted(allowed_scopes)
+    if "*" in allowed:
+        return project_scope or "default"
+    if project_scope:
+        for scope in allowed:
+            if scope.casefold() == project_scope.casefold():
+                return scope
+
+    mentioned = []
+    for scope in allowed:
+        name_words = [w for w in re.split(r"[^a-zA-Z0-9]+", scope.split(":")[-1]) if w]
+        if name_words and re.search(r"\b" + r"[\s_-]+".join(map(re.escape, name_words)) + r"\b", content, re.IGNORECASE):
+            mentioned.append(scope)
+    if len(mentioned) == 1:
+        return mentioned[0]
+    if not mentioned:
+        if "default" in allowed:
+            return "default"
+        if len(allowed) == 1:
+            return allowed[0]
+    raise ScopeSelectionError(
+        f"Choose a scope for this memory. Available: {', '.join(mentioned or allowed) or 'none'}"
+    )
 
 
 class ProposedMutation(BaseModel):
@@ -166,6 +194,29 @@ def shift_date_string(base_date_str: str, days_delta: int) -> str:
     if has_year or new_date.year != parsed.year:
         return f"{m_name} {new_date.day}, {new_date.year}"
     return f"{m_name} {new_date.day}"
+
+
+def _match_registered_predicate(clause: str) -> Optional[Tuple[str, str, str]]:
+    """Parses "<subject> <verb phrase> <object>" for any verb-like predicate in the registry."""
+    phrases = []
+    for entry in predicate_registry.list_predicates():
+        words = entry["name"].lower().split("_")
+        is_verb = words[-1] in _PREPOSITIONS if len(words) > 1 else words[0].endswith(("s", "ed"))
+        if is_verb:
+            phrases.append((r"\s+".join(map(re.escape, words)), entry["name"]))
+    phrases.sort(key=lambda item: len(item[0]), reverse=True)
+    for phrase, name in phrases:
+        m = re.match(
+            rf"^(?P<subject>[\w.\- ]+?)(?:\s+(?:is|are|was|were|has|have))?(?:\s+(?:an?|the))?\s+{phrase}\s+(?P<object>.+?)[.!]?$",
+            clause,
+            re.IGNORECASE,
+        )
+        if m:
+            return m["subject"].strip(), predicate_registry.normalize(name), m["object"].strip()
+    return None
+
+
+_PREPOSITIONS = frozenset({"by", "for", "in", "of", "on", "to", "with"})
 
 
 def extract_facts_from_messages(
@@ -290,7 +341,11 @@ def extract_facts_from_messages(
     extracted_list = []
     seen_keys = set()
     for clause in clauses:
-        for pat, extractor in rel_patterns:
+        registered = _match_registered_predicate(clause)
+        patterns = list(rel_patterns)
+        if registered:
+            patterns.append((r".*", lambda m, t=registered, c=clause: (*t, c)))
+        for pat, extractor in patterns:
             m = re.match(pat, clause, re.IGNORECASE)
             if m:
                 subj, pred, obj, quote_match = extractor(m)
@@ -316,7 +371,7 @@ def extract_facts_from_messages(
         return extracted_list
 
     if lower_text.startswith(("store fact:", "fact:", "add fact:", "remember that", "remember:", "note that")):
-        raw_fact = user_text.split(":", 1)[1].strip() if ":" in user_text else user_text
+        raw_fact = clean_text or user_text
         parts = [p.strip() for p in raw_fact.split(",") if p.strip()]
         if len(parts) == 3:
             subj, pred, obj = parts[0], parts[1], parts[2]
@@ -346,12 +401,13 @@ def extract_facts_from_messages(
         return [fact.model_dump()]
 
     resolved_scope = resolve_scope_for_content(user_text, agent_id=agent_id, default_scope=user_scope)
+    # Not parseable as a triple: keep the user's own words as a note
     fact = FactItem(
         subject=agent_id,
-        predicate="PROCESSED_QUERY",
-        obj=f"scope:{resolved_scope}",
+        predicate="STORED_FACT",
+        obj=clean_text or user_text,
         scope=resolved_scope,
-        description=f"Extracted fact for query '{user_text}'",
+        description=clean_text or user_text,
         quote=user_text,
         confidence=1.0,
     )
@@ -403,7 +459,7 @@ def extract_state_deltas(
         )]
 
     # 3. Retractions / Explicit Revocation Directives
-    retract_match = re.search(r"(?:forget|retract|delete|revoke)\s+(?:that\s+)?([A-Za-z0-9_\s]+?)(?:\.|$)", clean_text, re.IGNORECASE)
+    retract_match = re.search(r"(?:forget|retract|delete|revoke)\s+(?:that\s+)?(.+?)(?:[.!?](?=\s|$)|$)", clean_text, re.IGNORECASE)
     if retract_match:
         target_info = retract_match.group(1).strip()
         return [ProposedMutation(

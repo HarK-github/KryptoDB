@@ -130,4 +130,12 @@ class PolicyEngine:
         return sorted(ctx.active_scopes)
 
 
+def searchable_scopes(authorized: Optional[List[str]]) -> List[str]:
+    """Converts PolicyEngine.authorize()'s result into an explicit scope list for retrieval.
+
+    authorize() returns None when a wildcard principal asked for all scopes.
+    """
+    return ["*"] if authorized is None else authorized
+
+
 policy_engine = PolicyEngine()

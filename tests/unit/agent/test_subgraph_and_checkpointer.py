@@ -9,7 +9,7 @@ from kryptodb.agent_runtime.langgraph.graph import (
 )
 
 
-def test_extraction_subgraph_isolated():
+def test_extraction_subgraph_isolated(memory_daemon):
     """Verify isolated execution of extraction & write subgraph."""
     subgraph = create_extraction_subgraph()
 
@@ -25,7 +25,7 @@ def test_extraction_subgraph_isolated():
     assert len(result["pending_facts"]) > 0
 
 
-def test_mid_conversation_scope_revocation_time_travel():
+def test_mid_conversation_scope_revocation_time_travel(memory_daemon):
     """
     Simulate mid-conversation scope revocation using checkpointer state updates.
     Asserts that on scope revocation mid-thread, the pipeline gracefully routes to denied_handling.

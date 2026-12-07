@@ -72,6 +72,7 @@ class Authenticator:
 
     def _load_keys_from_db(self) -> None:
         with self._lock:
+            self._db_version = self._read_db_version()
             self._agent_keys.clear()
             cur = self._conn.execute(
                 "SELECT key_hash, key_id, agent_id, tenant_id, role, scopes_json, permissions_json, status, created_at, expires_at, revoked_at FROM api_keys"
@@ -90,6 +91,10 @@ class Authenticator:
                     "expires_at": expires_at,
                     "revoked_at": revoked_at,
                 }
+
+    def _read_db_version(self) -> int:
+        """Changes whenever another connection, such as another process, commits to the key store."""
+        return self._conn.execute("PRAGMA data_version").fetchone()[0]
 
     def reconfigure_db(self, db_path: str | Path) -> None:
         """Switches the backing SQLite database (useful for tests and runtime reconfiguration)."""
@@ -312,6 +317,9 @@ class Authenticator:
 
         token_hash = self._hash_key(token)
         with self._lock:
+            # The daemon and MCP servers share this store; a key revoked in one must stop working in all
+            if self._read_db_version() != self._db_version:
+                self._load_keys_from_db()
             meta = self._agent_keys.get(token_hash)
             if meta and meta.get("status") == "active" and not self._is_expired(meta.get("expires_at")):
                 role = meta.get("role", "writer")

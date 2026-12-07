@@ -40,14 +40,58 @@ function normalizeAgents(data: unknown): BackendAgent[] {
 function ScopeChip({ name }: { name: string }) { return <span className={`scope-chip scope-${name.toLowerCase().replace(/[^a-z]/g, '-')}`}><span className="scope-mark" />{name}</span> }
 function Button({ children, className = '', onClick, title, style }: { children: React.ReactNode; className?: string; onClick?: () => void; title?: string; style?: React.CSSProperties }) { return <button title={title} onClick={onClick} style={style} className={`ui-button ${className}`}>{children}</button> }
 
+function newThreadId(): string {
+    const bytes = crypto.getRandomValues(new Uint8Array(8))
+    return 'session_' + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+}
+
+/** What actually happened to a requested write or removal, as reported by the backend. */
+type MemoryEvent = {
+    event_id: string
+    event_type: 'MEMORY_COMMIT' | 'MEMORY_REVOKE'
+    status: 'SUCCESS' | 'ERROR' | 'CONFLICT' | 'REJECTED' | 'NOT_FOUND' | 'AMBIGUOUS' | 'SCOPE_REQUIRED'
+    subject?: string | null
+    predicate?: string | null
+    object?: string | null
+    scope?: string | null
+    detail?: string | null
+}
+
+type CandidateFact = { subject?: string; predicate?: string; obj?: string; description?: string; quote?: string; scope?: string }
+
+function memoryEventTitle(event: MemoryEvent): string {
+    const fact = [event.subject, event.predicate, event.object].filter(Boolean).join(' ')
+    if (event.status === 'SUCCESS') return `${event.event_type === 'MEMORY_REVOKE' ? 'Fact removed' : 'Fact committed'}: ${fact}`
+    if (event.status === 'REJECTED') return `Write rejected by reviewer: ${fact}`
+    if (event.status === 'CONFLICT') return `Conflicts with an existing fact: ${fact}`
+    return `${event.event_type === 'MEMORY_REVOKE' ? 'Nothing removed' : 'Not saved'}: ${fact}`
+}
+
+function toMemoryItem(event: MemoryEvent): ChatItem {
+    return { id: event.event_id, role: 'system', type: event.status === 'SUCCESS' ? 'committed' : 'write_rejected', scope: event.scope || 'AUTO', reason: event.detail || undefined, title: memoryEventTitle(event) }
+}
+
 type ChatItem =
     | { id: string; role: 'user'; text: string }
     | { id: string; role: 'agent'; text: string; steps?: string[]; isThinkingCollapsed?: boolean }
-    | { id: string; role: 'system'; type: 'recalled' | 'denied' | 'committed' | 'write_rejected'; count?: number; scope: string; reason?: string; nodeId?: string; fact?: string }
+    | { id: string; role: 'system'; type: 'recalled' | 'denied' | 'committed' | 'write_rejected'; count?: number; scope: string; reason?: string; nodeId?: string; title?: string }
 
 export default function AgentActivityModal({ onClose, onSelectNode }: { onClose: () => void; onSelectNode?: (n: any) => void }) {
-    const [pendingState, setPendingState] = useState<'pending' | 'approved' | 'rejected' | null>(null)
+    const [pendingState, setPendingState] = useState<'pending' | 'submitting' | null>(null)
     const [pendingFact, setPendingFact] = useState<{ tuple: string; scope: string; subject?: string; predicate?: string; obj?: string; description?: string; quote?: string } | null>(null)
+    const [approvalError, setApprovalError] = useState('')
+    const showPendingFact = (fact: CandidateFact) => {
+        const { subject = '', predicate = '', obj = '' } = fact
+        setPendingFact({
+            subject, predicate, obj,
+            description: fact.description || `${subject} ${predicate} ${obj}`.trim(),
+            quote: fact.quote || '',
+            tuple: `(${subject}, ${predicate}, ${obj})`,
+            scope: fact.scope || currentScopeRef.current
+        })
+        setApprovalError('')
+        setPendingState('pending')
+    }
     const [inputMsg, setInputMsg] = useState('')
     const [isSending, setIsSending] = useState(false)
     const [threadId, setThreadId] = useState<string>('')
@@ -193,18 +237,9 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
             } else if (data.type === 'denial_event') {
                 setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'system', type: 'denied', scope: data.scope, reason: data.reason, nodeId: 'n7' }])
             } else if (data.type === 'pending_approval') {
-                setPendingState('pending')
-                const pf = data.fact || {}
-                setPendingFact({
-                    subject: pf.subject || '',
-                    predicate: pf.predicate || '',
-                    obj: pf.obj || '',
-                    description: pf.description || `${pf.subject || ''} ${pf.predicate || ''} ${pf.obj || ''}`.trim(),
-                    quote: pf.quote || pf.quote_substring || '',
-                    tuple: pf.fact_tuple ? `(${pf.fact_tuple.join(', ')})` : `(${pf.subject || 'Entity'}, ${pf.predicate || 'PREDICATE'}, ${pf.obj || 'Object'})`,
-                    scope: pf.scope || currentScopeRef.current
-                })
-                setIsSending(false)
+                showPendingFact(data.fact)
+            } else if (data.type === 'memory_event') {
+                setMessages(prev => [...prev, toMemoryItem(data.event)])
             } else if (data.type === 'error') {
                 setIsSending(false)
                 setMessages(prev => [...prev, {
@@ -378,7 +413,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
     }, [isResizing])
 
     const handleResetChat = () => {
-        setThreadId('session_' + Math.random().toString(36).substring(2, 8))
+        setThreadId(newThreadId())
         setMessages([])
         setPendingState(null)
         setPendingFact(null)
@@ -425,6 +460,8 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
     }, [selectedAgent])
 
     const handleSelectAgent = (agentName: string) => {
+        // A thread belongs to the agent that started it
+        if (agentName !== selectedAgent) handleResetChat()
         setSelectedAgent(agentName)
         if (typeof window !== 'undefined') {
             window.localStorage.setItem('kryptodb_active_agent', agentName)
@@ -443,7 +480,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
 
     useEffect(() => {
         if (!threadId) {
-            setThreadId('session_' + Math.random().toString(36).substring(2, 8))
+            setThreadId(newThreadId())
             return
         }
         apiFetch(`/chat/${threadId}/history`)
@@ -486,43 +523,34 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         }
     }
 
-    const handleApprove = async () => {
-        setPendingState('approved')
-        const factDesc = pendingFact ? (pendingFact.description || `${pendingFact.subject || ''} ${pendingFact.predicate || ''} ${pendingFact.obj || ''}`.trim()) : ''
-        setMessages(prev => [
-            ...prev,
-            { id: String(Date.now()), role: 'system', type: 'committed', fact: factDesc, scope: pendingFact?.scope || currentScope, nodeId: 'n1' }
-        ])
-        if (threadId) {
-            try {
-                await apiFetch('/agent/approve', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ thread_id: threadId, approved: true })
-                })
-            } catch (e) {
-                console.warn('Approve call failed:', e)
+    // The card stays open until the backend confirms the decision; results come from its events.
+    const submitDecision = async (approved: boolean) => {
+        setPendingState('submitting')
+        setApprovalError('')
+        try {
+            const res = await apiFetch('/agent/approve', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ thread_id: threadId, approved })
+            })
+            const data = await res.json().catch(() => ({}))
+            if (!res.ok) {
+                setApprovalError(res.status === 403
+                    ? 'Only an admin key can approve or reject this write.'
+                    : String(data.detail || `The request failed (HTTP ${res.status}).`))
+                setPendingState('pending')
+                return
             }
-        }
-    }
-
-    const handleReject = async () => {
-        setPendingState('rejected')
-        const factDesc = pendingFact ? (pendingFact.description || `${pendingFact.subject || ''} ${pendingFact.predicate || ''} ${pendingFact.obj || ''}`.trim()) : ''
-        setMessages(prev => [
-            ...prev,
-            { id: String(Date.now()), role: 'system', type: 'write_rejected', fact: factDesc, scope: pendingFact?.scope || currentScope, reason: 'user_declined' }
-        ])
-        if (threadId) {
-            try {
-                await apiFetch('/agent/approve', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ thread_id: threadId, approved: false })
-                })
-            } catch (e) {
-                console.warn('Reject call failed:', e)
+            setMessages(prev => [...prev, ...(data.system_events as MemoryEvent[]).map(toMemoryItem)])
+            if (data.pending_interrupts.length > 0) {
+                showPendingFact(data.pending_interrupts[0].candidate_fact)
+            } else {
+                setPendingState(null)
+                setPendingFact(null)
             }
+        } catch {
+            setApprovalError('Could not reach the server. The write is still pending.')
+            setPendingState('pending')
         }
     }
 
@@ -794,10 +822,8 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                                 <span className="narration-title">
                                     ↳ {msg.type === 'recalled'
                                         ? `recalled ${msg.count || 1} fact${(msg.count || 1) > 1 ? 's' : ''}`
-                                        : msg.type === 'committed'
-                                        ? `Fact committed: ${msg.fact || 'Memory updated'}`
-                                        : msg.type === 'write_rejected'
-                                        ? 'Write rejected by reviewer'
+                                        : msg.title
+                                        ? msg.title
                                         : 'recall denied'}
                                 </span>
                                 <div className="narration-meta">
@@ -812,7 +838,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                 })}
 
                 {/* Inline Pending Approval Card */}
-                {pendingState === 'pending' && pendingFact && (
+                {pendingState && pendingFact && (
                     <div className="pending-approval-card">
                         <div className="pending-card-header">
                             <span className="pulsing-dot" />
@@ -833,10 +859,15 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                             <span>scope:</span>
                             <ScopeChip name={pendingFact.scope} />
                         </div>
-                        <div className="pending-actions">
-                            <Button className="danger" onClick={handleReject}>Reject</Button>
-                            <Button className="primary" onClick={handleApprove}>Approve & Write</Button>
-                        </div>
+                        {approvalError && <div role="alert" style={{ fontSize: '12px', margin: '6px 0' }}>{approvalError}</div>}
+                        {pendingState === 'submitting' ? (
+                            <div className="pending-actions">Submitting…</div>
+                        ) : (
+                            <div className="pending-actions">
+                                <Button className="danger" onClick={() => submitDecision(false)}>Reject</Button>
+                                <Button className="primary" onClick={() => submitDecision(true)}>Approve & Write</Button>
+                            </div>
+                        )}
                     </div>
                 )}
                 <div ref={messagesEndRef} />

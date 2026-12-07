@@ -20,7 +20,7 @@ def test_is_sensitive_scope_detection():
     assert is_sensitive_scope("RESEARCH:malware") is False
 
 
-def test_hitl_write_approval_approved():
+def test_hitl_write_approval_approved(memory_daemon):
     """
     Test Phase 7 Human-In-The-Loop gating on sensitive scope write (Approved path).
     Graph pauses on interrupt, and resumes when approved=True is passed.
@@ -77,7 +77,7 @@ def test_hitl_write_approval_rejected():
     assert "Write Rejected" in res2["messages"][-1].content
 
 
-def test_sqlite_durable_checkpointer():
+def test_sqlite_durable_checkpointer(memory_daemon):
     """Verify Phase 8 production durability using SqliteSaver checkpointer."""
     conn = sqlite3.connect(":memory:", check_same_thread=False)
     try:

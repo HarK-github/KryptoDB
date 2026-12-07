@@ -129,6 +129,11 @@ class FakeMemoryStore:
             return fact
         return None
 
+    def list_facts(self, context: RequestContext, limit: int = 50, offset: int = 0) -> List[MemoryRecord]:
+        visible = [f for f in self.facts.values() if self._matches_context(f, context)]
+        visible.sort(key=lambda f: f.valid_from, reverse=True)
+        return visible[offset:offset + limit]
+
     def find_active_by_subject_predicate(
         self, subject: str, predicate: str, context: RequestContext
     ) -> List[MemoryRecord]:
@@ -157,9 +162,9 @@ class FakeMemoryStore:
         self.supersede(old_id, new_fact.id, context)
         return self.write_fact(new_fact, context)
 
-    def revoke(self, id: str, context: RequestContext) -> None:
-        if id in self.facts:
-            old = self.facts[id]
+    def revoke(self, id: str, context: RequestContext) -> bool:
+        old = self.get_fact(id, context)
+        if old is not None:
             updated = old.model_copy(
                 update={
                     "status": MemoryStatus.REVOKED,
@@ -167,6 +172,7 @@ class FakeMemoryStore:
                 }
             )
             self.facts[id] = updated
+        return old is not None
 
     def search_vector(
         self, query_embedding: List[float], top_k: int, context: RequestContext

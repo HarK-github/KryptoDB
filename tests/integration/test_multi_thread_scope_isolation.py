@@ -5,7 +5,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
 
 
-def test_multi_thread_scope_isolation():
+def test_multi_thread_scope_isolation(memory_daemon):
     """
     End-to-end integration test running two parallel agent threads with different scope tokens
     through the exact same compiled graph instance.

@@ -36,6 +36,7 @@ from kryptodb.infrastructure.neo4j.queries import (
     FIND_ENTITY_QUERY,
     GET_FACT_QUERY,
     LIST_EVENTS_BY_SESSION_QUERY,
+    LIST_FACTS_QUERY,
     LIST_INCIDENT_FACTS_QUERY,
     SAVE_ENTITY_PROFILE_QUERY,
     PURGE_USER_EPISODES_QUERY,
@@ -157,6 +158,12 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
         r = row.get("r", {})
         r_props = dict(r) if hasattr(r, "items") else (r if isinstance(r, dict) else {})
         return self._record_to_memory(r_props, row.get("subject", ""), row.get("object", ""))
+
+    def list_facts(self, context: RequestContext, limit: int = 50, offset: int = 0) -> List[MemoryRecord]:
+        filter_clause, params = FilterBuilder.build(context, alias="r")
+        query = LIST_FACTS_QUERY.replace("{filter_clause}", filter_clause)
+        rows = self._execute(query, raise_on_error=True, limit=limit, offset=offset, **params)
+        return [self._record_to_memory(dict(row["r"]), row["subject"], row["object"]) for row in rows]
 
     def find_active_by_subject_predicate(
         self, subject: str, predicate: str, context: RequestContext
