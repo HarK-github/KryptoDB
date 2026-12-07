@@ -31,4 +31,7 @@ def test_langgraph_json_validity():
 
     assert "graphs" in config
     assert "kryptodb_agent" in config["graphs"]
-    assert config["graphs"]["kryptodb_agent"] == "./kryptodb/agent/graph.py:get_compiled_graph"
+    path, factory = config["graphs"]["kryptodb_agent"].split(":")
+    assert path == "./kryptodb/agent_runtime/langgraph/graph.py"
+    assert os.path.exists(path)
+    assert factory == "get_compiled_graph"

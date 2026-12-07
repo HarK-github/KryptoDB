@@ -1,49 +1,92 @@
 "use client"
 
 import { useEffect, useState } from "react"
+import { ArrowDownRight, ArrowUpRight, Asterisk, Database, GitBranch, LockKeyhole, Network, ShieldCheck } from "lucide-react"
 import EarthGraph from "@/components/earth-graph"
 import "./landing.css"
+
 const githubUrl = "https://github.com/HarK-github/KryptoDB"
 
 function Mark() {
-  return <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="2" /><rect x="14" y="2" width="8" height="8" rx="2" /><rect x="2" y="14" width="8" height="8" rx="2" /><rect x="14" y="14" width="8" height="8" rx="2" /><path d="M10 6h4M6 10v4M18 10v4M10 18h4" /></svg>
+  return <span className="brand-mark" aria-hidden="true"><Network size={18} strokeWidth={1.7} /></span>
 }
-function Arrow() { return <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2 12 12 2M4 2h8v8" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" /></svg> }
-function GraphIcon() { return <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true"><circle cx="4" cy="10" r="2"/><circle cx="15.5" cy="4" r="2"/><circle cx="16" cy="16" r="2"/><path d="m5.8 9 7.7-4M5.8 11l8.4 4"/></svg> }
-function LockIcon() { return <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true"><rect x="3.5" y="8.5" width="13" height="9" rx="2"/><path d="M6.5 8.5V6a3.5 3.5 0 0 1 7 0v2.5"/></svg> }
-function UsersIcon() { return <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true"><circle cx="10" cy="6" r="2.7"/><path d="M4.5 17c.3-3 2-4.5 5.5-4.5s5.2 1.5 5.5 4.5M3 10.5c-1.1.5-1.7 1.5-1.8 3M17 10.5c1.1.5 1.7 1.5 1.8 3"/></svg> }
+
+const projects = [
+  { number: "01", title: "Memory with provenance", detail: "Every answer traces back to the facts and relationships that support it.", tag: "RETRIEVAL", art: "project-art--graph", icon: GitBranch },
+  { number: "02", title: "Access by design", detail: "Scope-aware reads and writes keep each agent inside its intended boundary.", tag: "SECURITY", art: "project-art--access", icon: LockKeyhole },
+  { number: "03", title: "Knowledge that changes", detail: "Contradictions, validity windows, and attributed facts are part of the model.", tag: "MEMORY", art: "project-art--memory", icon: Database },
+]
+
+function Ticker() {
+  return <div className="ticker" aria-label="Graph memory infrastructure"><div className="ticker-track" aria-hidden="true">
+    {[0, 1].map((copy) => <div className="ticker-run" key={copy}><span>MEMORY, MADE</span><Asterisk /><em>traceable</em><Asterisk /><span className="ticker-outline">BY DESIGN</span><Asterisk /><em>built for agents</em><Asterisk /></div>)}
+  </div></div>
+}
 
 export default function KryptoDBLanding() {
   const [menuOpen, setMenuOpen] = useState(false)
   useEffect(() => { const close = (e: KeyboardEvent) => e.key === "Escape" && setMenuOpen(false); document.addEventListener("keydown", close); return () => document.removeEventListener("keydown", close) }, [])
-  return <div className="landing-page">
-    <div className={`menu-backdrop ${menuOpen ? "open" : ""}`} onClick={() => setMenuOpen(false)} />
-    <div className="page">
-      <header className="landing-header">
-        <a className="logo" href="#top"><Mark /><span>Krypto<span>DB</span></span></a>
-        
-        <a className="btn btn-solid header-cta" href="/playground">Get Started</a>
-        <button className={`burger ${menuOpen ? "open" : ""}`} aria-label="Toggle navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><i/><i/><i/></button>
-      </header>
-      
-      <main className="hero" id="top">
+  const closeMenu = () => setMenuOpen(false)
+
+  return <div className="landing-page" id="top">
+    <div className="structural-grid" aria-hidden="true" />
+    <div className={`menu-backdrop ${menuOpen ? "open" : ""}`} onClick={closeMenu} />
+    <header className="landing-header">
+      <nav className={`landing-nav ${menuOpen ? "open" : ""}`} aria-label="Main navigation">
+        <a href="#work" onClick={closeMenu}>Capabilities</a><a href="#approach" onClick={closeMenu}>Approach</a><a href="#journal" onClick={closeMenu}>Journal</a>
+      </nav>
+      <a className="logo" href="#top" aria-label="KryptoDB home"><Mark /><span className="logo-name"><em>Krypto</em><strong>DB</strong></span></a>
+      <a className="header-cta" href="/playground">Open playground <ArrowUpRight size={14} /></a>
+      <button className={`burger ${menuOpen ? "open" : ""}`} aria-label="Toggle navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><i/><i/></button>
+    </header>
+
+    <main>
+      <section className="hero" aria-labelledby="hero-title">
         <div className="hero-copy">
-          <div className="badge">HIGH-PERFORMANCE MULTI-AGENT GRAPHRAG</div>
-          <h1><span className="headline-line"><em>Memory</em> for agents.</span><span className="headline-line"><em>Grounded</em> in graph truth.</span></h1>
-          <p className="lede">Hybrid vector + fulltext graph retrieval with 2-hop traversal, verifiable provenance chains, and write-time contradiction detection on Neo4j.</p>
-          <div className="hero-actions">
-            <a className="btn btn-solid hero-btn" href="/playground">Enter the Playground <Arrow /></a>
-            <a className="btn btn-ghost hero-btn" href={githubUrl} target="_blank" rel="noreferrer">View on GitHub <Arrow /></a>
+          <div className="availability"><span className="status-pulse" /> GRAPH MEMORY / SYSTEM 01</div>
+          <h1 id="hero-title"><span>Memory for</span><span className="hero-second"><i>agents.</i> <b>Grounded</b></span><span className="hero-third">in graph truth.</span></h1>
+          <div className="hero-bottom">
+            <p className="lede">A durable memory layer for multi-agent systems. Retrieve across connected facts, inspect every source, and keep context within its boundaries.</p>
+            <div className="hero-actions"><a className="start-button" href="/playground">Enter the playground <ArrowUpRight size={17} /></a><a className="text-link" href={githubUrl} target="_blank" rel="noreferrer">Explore the repository <ArrowUpRight size={14} /></a></div>
           </div>
+          <div className="hero-readout"><span>01 — HYBRID RETRIEVAL</span><span>02 — ATTRIBUTED FACTS</span><span>03 — NEO4J GRAPH</span></div>
         </div>
-        <div className="hero-earth"><EarthGraph /></div>
-      </main>
-      
-      <footer className="stats">
-        <div className="stat"><GraphIcon />Native Neo4j Hybrid RRF Search</div>
-        <div className="stat"><LockIcon />2-Hop Traversal with Attributed Provenance</div>
-        <div className="stat"><UsersIcon />Cardinality-Aware Conflict Engine</div>
-      </footer>
-    </div>
+        <div className="hero-visual" aria-label="Interactive graph of connected memory nodes">
+          <div className="visual-topline"><span>FIG. 01 / LIVE GRAPH MODEL</span><span>37° 46′ 49.2″ N</span></div>
+          <div className="earth-frame"><div className="hero-earth"><EarthGraph /></div><div className="graph-crosshair" aria-hidden="true" /></div>
+          <div className="system-card"><div className="system-card-head"><span>MEMORY FABRIC</span><span className="system-live"><i /> ACTIVE</span></div><div className="system-id">KDB / GRAPH–001</div><div className="system-bars"><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/><i/></div><div className="system-card-foot"><span>VECTOR + FULLTEXT</span><span>2-HOP SEARCH</span></div></div>
+          <div className="visual-caption"><span>CONNECTED CONTEXT, WITH SOURCE.</span><span>SCROLL TO EXPLORE <ArrowDownRight size={13}/></span></div>
+        </div>
+      </section>
+
+      <Ticker />
+
+      <section className="work-section" id="work">
+        <div className="section-heading"><div><span className="eyebrow">THE SYSTEM / 01—03</span><h2>Infrastructure for <i>remembering.</i></h2></div><p>Useful context should be retrievable, inspectable, and governed at every step.</p></div>
+        <div className="project-list">{projects.map(({ number, title, detail, tag, art, icon: Icon }) => <a className="project-row" href="/playground" key={number}>
+          <span className="project-number">{number}</span><div className="project-title"><h3>{title}</h3><p>{detail}</p></div>
+          <div className={`project-art ${art}`} aria-hidden="true"><div className="art-grid"/><Icon size={46} strokeWidth={1} /><span>{tag} / KDB</span></div>
+          <span className="project-tag">{tag}</span><span className="project-view"><ArrowUpRight size={17}/></span>
+        </a>)}</div>
+      </section>
+
+      <section className="approach-section" id="approach">
+        <div className="approach-kicker"><span className="eyebrow">A DIFFERENT KIND OF CONTEXT</span><span>DESIGNED FOR SYSTEMS THAT NEED TO KNOW WHY.</span></div>
+        <div className="approach-statement"><span>Not another</span><span>black box.</span><span className="approach-em">A memory with</span><span className="approach-em">a <i>paper trail.</i></span></div>
+        <div className="approach-bottom"><p>KryptoDB connects vector and full-text search to a traversable knowledge graph. Each result carries its provenance. Each operation respects scope.</p><a href="/playground" className="round-link" aria-label="Explore the playground"><ArrowUpRight size={21}/></a></div>
+        <div className="approach-index"><span><ShieldCheck size={15}/> ACCESS CONTROL AT THE EDGE</span><span>01 / STORE</span><span>02 / RETRIEVE</span><span>03 / VERIFY</span></div>
+      </section>
+
+      <section className="journal-section" id="journal">
+        <div className="journal-title"><span className="eyebrow">FIELD NOTES / 001</span><h2>Built to make<br/><i>context accountable.</i></h2></div>
+        <div className="journal-note"><div className="note-rule"/><p>When an agent remembers, the system should be able to show what it remembers, where it came from, and who is allowed to see it.</p><div className="note-meta"><span>DESIGN PRINCIPLE</span><span>READ / 04 MIN</span></div></div>
+      </section>
+    </main>
+
+    <footer className="landing-footer">
+      <div className="footer-top"><span className="eyebrow">HAVE A SYSTEM THAT NEEDS A MEMORY?</span><a href="mailto:hello@kryptodb.dev">Let’s build <i>with context.</i><ArrowUpRight size={26}/></a><div className="footer-cta-row"><a href="/playground" className="start-button start-button-light">Open the playground <ArrowUpRight size={16}/></a><a href={githubUrl} target="_blank" rel="noreferrer" className="footer-github">VIEW SOURCE ON GITHUB <ArrowUpRight size={13}/></a></div></div>
+      <div className="footer-watermark" aria-hidden="true">KRYPTODB</div>
+      <div className="footer-bottom"><a className="footer-brand" href="#top"><Mark/><span><i>Krypto</i>DB</span></a><span className="footer-status"><i/> SYSTEM INTERFACE READY</span><span>© 2026 KRYPTODB / GRAPH MEMORY INFRASTRUCTURE</span><a href="#top">BACK TO TOP ↑</a></div>
+    </footer>
   </div>
 }

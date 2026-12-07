@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.episodic.events import record_event
@@ -12,6 +12,8 @@ from kryptodb.core.episodic.summaries import summarize_session
 from kryptodb.core.identity.policy import searchable_scopes
 from kryptodb.core.memory.memory_service import memory_service
 from kryptodb.core.memory.models import MemoryRecord
+from kryptodb.core.memory.sensitive import Sensitivity
+from kryptodb.core.memory.write_policy import ApprovalRequiredError
 from kryptodb.core.retrieval.ranking import AttributedMemoryResult
 from kryptodb.core.retrieval.service import retrieval_service
 from kryptodb.infrastructure.audit_ledger import audit_ledger
@@ -30,6 +32,23 @@ class ProposeMemoryRequest(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     source_event_id: Optional[str] = None
     quote_substring: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, description="The chat this fact comes from.")
+    conversation: Optional[str] = Field(
+        default=None, max_length=20_000,
+        description="What was said around the fact. Used to tell who or what its names mean, never stored.",
+    )
+    replaces: Optional[str] = Field(default=None, description="Id of a fact about the same subject that this one makes untrue.")
+    approved: bool = Field(default=False, description="A person agreed to storing this health or identity fact.")
+    sensitivity: Sensitivity = Field(default=Sensitivity.NONE, description="How sensitive the caller knows the fact to be.")
+
+
+class NameAnswerRequest(BaseModel):
+    """The answer to a "name_question" returned with a saved fact."""
+
+    name: str
+    options: List[str] = Field(min_length=1, max_length=20)
+    same_as: Optional[str] = Field(default=None, description="The option it is; null if it is none of them.")
+    scope: str = "default"
     session_id: Optional[str] = None
 
 
@@ -38,6 +57,11 @@ class SearchMemoryRequest(BaseModel):
     max_hops: int = Field(default=2, ge=1, le=2)
     top_k: int = Field(default=10, ge=1, le=50)
     scopes: Optional[List[str]] = None
+    include_superseded: bool = Field(default=False, description="Also return facts that were since replaced.")
+    recorded_since: Optional[AwareDatetime] = Field(
+        default=None, description="Return what was saved from this time on; the query only orders the results."
+    )
+    recorded_until: Optional[AwareDatetime] = Field(default=None, description="Return what was saved before this time.")
 
 
 class CorrectMemoryRequest(BaseModel):
@@ -51,8 +75,9 @@ class RecordEventRequest(BaseModel):
     scope: str = "default"
 
 
+# Not async: comparing names may wait for a language model, which must not block other requests
 @v1_router.post("/memory/propose", response_model=MemoryRecord)
-async def propose_memory_route(
+def propose_memory_route(
     req: ProposeMemoryRequest,
     context: RequestContext = Depends(get_request_context),
 ):
@@ -77,6 +102,10 @@ async def propose_memory_route(
             source_event_id=req.source_event_id,
             quote_substring=req.quote_substring,
             session_id=req.session_id,
+            conversation=req.conversation,
+            replaces=req.replaces,
+            approved=req.approved,
+            sensitivity=req.sensitivity,
         )
         audit_ledger.append(
             actor=context.agent_id,
@@ -87,8 +116,34 @@ async def propose_memory_route(
             target_id=rec.id,
         )
         return rec
+    except ApprovalRequiredError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@v1_router.post("/memory/names")
+def answer_name_question_route(
+    req: NameAnswerRequest,
+    context: RequestContext = Depends(get_request_context),
+):
+    """Records whether a name means a known entity, and moves the facts concerned."""
+    authorize_or_403(context, "memory:write", target_scopes=[req.scope], audit_ledger=audit_ledger)
+    try:
+        result = memory_service.answer_name_question(
+            req.name, req.options, req.same_as, context, scope=req.scope, session_id=req.session_id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    audit_ledger.append(
+        actor=context.agent_id,
+        action="memory:names",
+        tenant_id=context.tenant_id,
+        scope=req.scope,
+        outcome="allowed",
+        target_id=result.get("fact_id") or "names_separated",
+    )
+    return result
 
 
 @v1_router.post("/memory/search", response_model=List[AttributedMemoryResult])
@@ -102,14 +157,21 @@ async def search_memory_route(
         target_scopes=req.scopes,
         audit_ledger=audit_ledger,
     )
-    return retrieval_service.search(
-        query=req.query,
-        tenant_id=context.tenant_id,
-        active_scopes=searchable_scopes(effective_scopes),
-        top_k=req.top_k,
-        max_hops=req.max_hops,
-        now=context.now,
+    history = req.model_dump(
+        include={"include_superseded", "recorded_since", "recorded_until"}, exclude_defaults=True
     )
+    try:
+        return retrieval_service.search(
+            query=req.query,
+            tenant_id=context.tenant_id,
+            active_scopes=searchable_scopes(effective_scopes),
+            top_k=req.top_k,
+            max_hops=req.max_hops,
+            now=context.now,
+            **history,
+        )
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc))
 
 
 @v1_router.get("/memory", response_model=List[MemoryRecord])
@@ -135,7 +197,7 @@ async def get_memory_route(
 
 
 @v1_router.patch("/memory/{id}", response_model=MemoryRecord)
-async def correct_memory_route(
+def correct_memory_route(
     id: str,
     req: CorrectMemoryRequest,
     context: RequestContext = Depends(get_request_context),
@@ -148,7 +210,7 @@ async def correct_memory_route(
 
 
 @v1_router.delete("/memory/{id}")
-async def forget_memory_route(
+def forget_memory_route(
     id: str,
     context: RequestContext = Depends(get_request_context),
 ):

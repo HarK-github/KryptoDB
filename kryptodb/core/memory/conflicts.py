@@ -7,7 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from kryptodb.core.context import RequestContext
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
+from kryptodb.core.memory.models import MemoryRecord
 from kryptodb.core.memory.predicates import Cardinality, predicate_registry
 
 if TYPE_CHECKING:

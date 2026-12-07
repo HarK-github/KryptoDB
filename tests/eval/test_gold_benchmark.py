@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import json
-import pytest
 from pathlib import Path
-from typing import Dict, List, Any, Set
 from datetime import datetime, timezone
 
 from tests.eval.metrics import compute_recall_at_k, compute_precision_at_k, compute_ndcg_at_k
@@ -223,13 +221,13 @@ def test_gold_benchmark_evaluation_suite():
     mean_precision = sum(precision_list) / len(precision_list)
     mean_ndcg = sum(ndcg_list) / len(ndcg_list)
 
-    print(f"\n=======================================================")
-    print(f"📊 KryptoDB Gold Benchmark Results (25 Queries)")
-    print(f"=======================================================")
+    print("\n=======================================================")
+    print("📊 KryptoDB Gold Benchmark Results (25 Queries)")
+    print("=======================================================")
     print(f"Mean Recall@10:    {mean_recall:.4f}")
     print(f"Mean Precision@10: {mean_precision:.4f}")
     print(f"Mean nDCG@10:      {mean_ndcg:.4f}")
-    print(f"=======================================================")
+    print("=======================================================")
 
     assert mean_recall >= 0.85, f"Expected Mean Recall >= 0.85, got {mean_recall:.4f}"
     assert mean_ndcg >= 0.80, f"Expected Mean nDCG >= 0.80, got {mean_ndcg:.4f}"

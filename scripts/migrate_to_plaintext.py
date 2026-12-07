@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import sys
 
 from kryptodb.infrastructure.neo4j.client import neo4j_client

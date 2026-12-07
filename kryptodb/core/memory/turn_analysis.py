@@ -11,10 +11,12 @@ import json
 import logging
 import re
 from enum import Enum
-from typing import Any, Dict, List, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 
+from kryptodb.core.memory.conversation import names_the_speaker, is_pronoun, recent_turns, replace_pronouns
+from kryptodb.core.message_text import message_text
 from kryptodb.core.settings import settings
 
 logger = logging.getLogger("kryptodb.core.memory.turn_analysis")
@@ -116,7 +118,7 @@ RULES:
    - OPINION: Subjective assessments or value judgments ("he is very interesting person", "that movie is great").
    - QUESTION: Requests for information, inquiries, queries, or requests to synthesize/summarize/compare stored knowledge ("what does he like to read?", "where is my key?", "generate a summary of Apollo Service", "compare the trade-offs between Raft and Paxos").
    - COMMAND: Operational directives to the system ("confirm you've logged these details", "stop", "pause").
-   - CHITCHAT: Greetings, pleasantries, small talk, gratitude ("hello", "thanks", "bye").
+   - CHITCHAT: Greetings, pleasantries, small talk, gratitude ("hello", "thanks", "bye"). Also passing remarks about how things are at this moment, such as the weather, a mood or what someone is just doing, if nobody would need to know them tomorrow ("I am standing outside right now", "what a grey day"). Not CHITCHAT but STATEMENT: absences, illness, travel, appointments, deadlines, outages, and anything that holds in general or happens regularly.
    - HYPOTHETICAL: Speculative or hedged statements ("I might try vegan food tomorrow", "maybe we should go").
    - CORRECTION: Updates, overrides, or corrections to existing facts ("migrate the cache to Memcached instead", "actually, she is the lead").
    - TEMPORAL_MODIFICATION: Date or timeline adjustments ("push the launch back by 10 days", "reschedule to Dec 1").
@@ -139,7 +141,9 @@ RULES:
    - Inspect recent turns and the focus entity to resolve pronouns ("he", "she", "they", "it").
    - If "he" refers to a person mentioned in recent turns (e.g. "Bob Smith"), resolve it:
      surface="he", resolved_to="Bob Smith", resolution="coreference".
-   - If a pronoun has no clear antecedent in context, mark it:
+   - Resolve each pronoun on its own. If only one named person in the recent turns can fit it, that is the antecedent, even if
+     another pronoun was left unclear earlier ("They approved it." [unclear] "Marek joined the team." "He starts on Monday." -> "He" is Marek).
+   - If a pronoun has no clear antecedent in context, or several named people fit equally well, mark it:
      surface="he", resolved_to=null, resolution="unresolved".
    - NEVER invent or guess an antecedent if none was mentioned.
 
@@ -155,6 +159,23 @@ RULES:
 
 Return STRICT JSON matching the TurnAnalysisResult schema.
 """
+
+
+class PronounCandidates(BaseModel):
+    pronoun: str = Field(description="The pronoun, as written in the message")
+    candidates: List[str] = Field(
+        default_factory=list,
+        description="Every name in the conversation that the pronoun could stand for; empty if none fits",
+    )
+
+
+class PronounCandidatesResult(BaseModel):
+    pronouns: List[PronounCandidates] = Field(default_factory=list)
+
+
+PRONOUN_PROMPT = """For each listed pronoun in the latest message, list every person or thing named in the conversation that it could stand for.
+Copy the names as written there. Leave out names that do not fit the pronoun's gender or number, or the sentence.
+List all that fit, even if one seems more likely. Earlier pronouns that nobody explained do not matter and are not names."""
 
 
 class LLMTurnAnalyzer:
@@ -192,24 +213,7 @@ class LLMTurnAnalyzer:
             )
 
         # Format context turns
-        history_text = ""
-        if conversation_history:
-            recent_turns = conversation_history[-settings.max_recent_turns :]
-            formatted_turns = []
-            for m in recent_turns:
-                role = "User"
-                content = ""
-                if hasattr(m, "content"):
-                    content = str(m.content)
-                    if hasattr(m, "type") and m.type == "human":
-                        role = "User"
-                    elif hasattr(m, "type") and m.type == "ai":
-                        role = "Assistant"
-                elif isinstance(m, dict):
-                    role = m.get("role", "User").capitalize()
-                    content = str(m.get("content", ""))
-                formatted_turns.append(f"{role}: {content}")
-            history_text = "\n".join(formatted_turns)
+        history_text = "\n".join(recent_turns(conversation_history or [], current=clean_text).lines())
 
         user_prompt = (
             f"Context (recent turns):\n{history_text if history_text else 'None'}\n\n"
@@ -228,11 +232,11 @@ class LLMTurnAnalyzer:
                         HumanMessage(content=user_prompt),
                     ]
                 )
-                if isinstance(res, TurnAnalysisResult):
-                    return self._enforce_safety_rules(res, clean_text)
                 if isinstance(res, dict):
-                    parsed = TurnAnalysisResult.model_validate(res)
-                    return self._enforce_safety_rules(parsed, clean_text)
+                    res = TurnAnalysisResult.model_validate(res)
+                if isinstance(res, TurnAnalysisResult):
+                    self._recheck_unclear_pronouns(res, clean_text, history_text)
+                    return self._enforce_safety_rules(res, clean_text)
                 if hasattr(res, "intent"):
                     intent_val = getattr(res.intent, "value", str(res.intent)).lower()
                     segs = []
@@ -281,7 +285,7 @@ class LLMTurnAnalyzer:
                         HumanMessage(content=user_prompt),
                     ]
                 )
-                raw_content = resp.content if hasattr(resp, "content") else str(resp)
+                raw_content = message_text(resp)
                 clean_raw = re.sub(r"^```(?:json)?\s*", "", raw_content.strip(), flags=re.MULTILINE)
                 clean_raw = re.sub(r"\s*```$", "", clean_raw.strip(), flags=re.MULTILINE)
                 idx = clean_raw.find("{")
@@ -295,8 +299,50 @@ class LLMTurnAnalyzer:
         # Deterministic rule-based fallback when LLM is unavailable
         return self._heuristic_analyze_turn(clean_text, conversation_history, focus_entity)
 
+    def _recheck_unclear_pronouns(self, result: TurnAnalysisResult, message: str, history: str) -> None:
+        """Asks about unclear pronouns separately, and resolves those that only one name fits.
+
+        Smaller models tend to call a pronoun unclear because an earlier one was. Listing who it
+        could be is an easier task, and the decision is made here: none or several stay unclear.
+        """
+        unclear = [
+            e for e in result.mentioned_entities
+            if is_pronoun(e.surface) and (e.resolution == EntityResolution.UNRESOLVED or not e.resolved_to)
+        ]
+        if not unclear or not history:
+            return
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+
+            listed = ", ".join(sorted({e.surface.strip().lower() for e in unclear}))
+            answer = self.llm.with_structured_output(PronounCandidatesResult).invoke([
+                SystemMessage(content=PRONOUN_PROMPT),
+                HumanMessage(content=f"Conversation:\n{history}\n\nLatest message: {message}\n\nPronouns: {listed}"),
+            ])
+            if not isinstance(answer, PronounCandidatesResult):
+                return
+        except Exception as exc:
+            logger.warning("Could not recheck unclear pronouns, they stay unclear: %s", exc)
+            return
+
+        found: Dict[str, set] = {}
+        for item in answer.pronouns:
+            found.setdefault(item.pronoun.strip().lower(), set()).update(c.strip() for c in item.candidates)
+        for entity in unclear:
+            names = found.get(entity.surface.strip().lower(), set())
+            name = next(iter(names)) if len(names) == 1 else ""
+            if name and not is_pronoun(name) and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", history, re.IGNORECASE):
+                entity.resolved_to, entity.resolution = name, EntityResolution.COREFERENCE
+                if result.retrieval_query:
+                    result.retrieval_query = replace_pronouns(result.retrieval_query, {entity.surface.strip(): name})
+
     def _enforce_safety_rules(self, result: TurnAnalysisResult, original_text: str) -> TurnAnalysisResult:
         """Code-level safety enforcement guarding against LLM policy leakage."""
+        for entity in result.mentioned_entities:
+            # "I" and "my flight" are never unclear: they belong to the person who is speaking
+            if entity.resolution == EntityResolution.UNRESOLVED and names_the_speaker(entity.surface):
+                entity.resolution = EntityResolution.EXPLICIT
+                entity.resolved_to = entity.resolved_to or entity.surface
         cleaned_segments = []
         for seg in result.segments:
             # Questions, commands, chitchat, hypotheticals, retractions can NEVER be durable

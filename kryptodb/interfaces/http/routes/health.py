@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from fastapi import APIRouter, Request
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 
@@ -11,7 +13,13 @@ router = APIRouter(tags=["Health"])
 @router.get("/health")
 @router.get("/healthz")
 async def health_check(request: Request):
-    payload = {"status": "ok", "service": "kryptodb", "version": "0.2.0"}
+    storage_mode = getattr(request.app.state, "storage_mode", os.getenv("KRYPTODB_STORAGE_MODE", "plaintext"))
+    payload = {
+        "status": "ok",
+        "service": "kryptodb",
+        "version": "0.3.0",
+        "storage_mode": storage_mode,
+    }
     audit_status = getattr(request.app.state, "latest_plaintext_audit", None)
     if audit_status is not None:
         payload["plaintext_audit"] = audit_status

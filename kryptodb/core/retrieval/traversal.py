@@ -94,6 +94,7 @@ class MultiHopTraverser:
                         "description": r["description"],
                         "scope": r["scope"],
                         "confidence": float(r["confidence"] or 1.0),
+                        "valid_from": r.get("valid_from"),
                     }],
                 })
         except Exception as exc:
@@ -155,6 +156,7 @@ class MultiHopTraverser:
                             "description": r.get("e1_desc"),
                             "scope": r.get("e1_scope", "default"),
                             "confidence": e1_c,
+                            "valid_from": r.get("e1_valid_from"),
                         },
                         {
                             "hop": 2,
@@ -165,6 +167,7 @@ class MultiHopTraverser:
                             "description": r.get("e2_desc"),
                             "scope": r.get("e2_scope", "default"),
                             "confidence": e2_c,
+                            "valid_from": r.get("e2_valid_from"),
                         }
                     ],
                 })

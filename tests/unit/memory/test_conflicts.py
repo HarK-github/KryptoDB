@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import pytest
-from datetime import datetime, timezone
 
 from kryptodb.core.context import RequestContext
-from kryptodb.core.memory.entity_resolution import EntityResolver
 from kryptodb.core.memory.memory_service import MemoryService
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
+from kryptodb.core.memory.models import MemoryStatus
 from kryptodb.core.memory.write_policy import WritePolicyViolation
 from kryptodb.core.ports import Event
-from tests.fakes import FakeEmbedder, FakeEventStore, FakeMemoryStore
+from tests.fakes import FakeEventStore, FakeMemoryStore
 
 
 def test_predicate_cardinality_functional_supersedes():
@@ -112,34 +110,3 @@ def test_quote_substring_validation():
             quote_substring="I currently live in Paris",
             session_id="sess-1",
         )
-
-
-def test_entity_resolution_no_silent_auto_merge():
-    """Fuzzy entity matches create POSSIBLE_SAME_AS candidate but NEVER auto-merge."""
-    embedder = FakeEmbedder(dimension=64)
-    store = FakeMemoryStore(embedder=embedder)
-    resolver = EntityResolver(fuzzy_threshold=0.92)
-    ctx = RequestContext.create(tenant_id="tenant-acme", agent_id="agent-1", active_scopes=["default"])
-
-    # Create Alice Smith
-    store.write_fact(
-        MemoryRecord(
-            id="f-alice",
-            subject="Alice Smith",
-            predicate="WORKS_FOR",
-            object="Acme",
-            tenant_id="tenant-acme",
-        ),
-        ctx,
-    )
-
-    # 1. Exact normalized match: auto-merges
-    exact_res = resolver.resolve("  alice smith  ", ctx, store, embedder)
-    assert exact_res.is_exact_merge is True
-    assert exact_res.matched_entity is not None
-    assert exact_res.matched_entity.name == "Alice Smith"
-
-    # 2. Alice Johnson (different person): MUST NOT auto-merge
-    diff_res = resolver.resolve("Alice Johnson", ctx, store, embedder)
-    assert diff_res.is_exact_merge is False
-    assert diff_res.matched_entity is None

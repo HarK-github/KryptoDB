@@ -12,7 +12,6 @@ Ensures that:
    and skip memory mutations completely.
 """
 
-import pytest
 from langchain_core.messages import HumanMessage, AIMessage
 from unittest.mock import MagicMock
 
@@ -21,12 +20,11 @@ from kryptodb.agent_runtime.langgraph.graph import (
     MessageIntent,
     IntentClassificationResult,
     create_intent_classifier_node,
-    create_agent_graph,
     get_compiled_graph,
 )
 
 
-def test_intent_classification_inquiry_routes_to_search_only():
+def test_intent_classification_inquiry_routes_to_search_only(memory_daemon):
     """Verify an inquiry classifies as should_store_memory=False and does NOT save to memory."""
     mock_llm = MagicMock()
     mock_classifier = MagicMock()

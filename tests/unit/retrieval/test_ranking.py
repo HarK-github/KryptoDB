@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
 from datetime import datetime, timezone, timedelta
 
-from kryptodb.core.retrieval.ranking import PathReranker, AttributedMemoryResult
+from kryptodb.core.retrieval.ranking import PathReranker
 from kryptodb.core.retrieval.provenance import format_citation, format_provenance_chain
 from kryptodb.core.retrieval.ranking import ProvenanceStep
 

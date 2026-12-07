@@ -1,4 +1,3 @@
-import pytest
 from unittest.mock import MagicMock
 from kryptodb.storage.neo4j_client import Neo4jClient
 from kryptodb.storage.redis_client import RedisClient

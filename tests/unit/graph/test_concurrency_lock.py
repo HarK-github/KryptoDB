@@ -1,6 +1,5 @@
-import pytest
 import threading
-from kryptodb.storage.redis_client import redis_client, WriteLockError
+from kryptodb.infrastructure.redis.client import redis_client, WriteLockError
 
 
 def test_concurrency_lock_prevents_duplicate_writer():

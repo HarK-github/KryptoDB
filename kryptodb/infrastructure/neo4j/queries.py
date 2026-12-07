@@ -9,6 +9,13 @@ RETURN r, s.name AS subject, o.name AS object
 LIMIT 1
 """
 
+# Only a current fact holds its key: once replaced or forgotten, the same fact can be stored again
+RELEASE_OUTDATED_KEYS_QUERY = """
+MATCH ()-[r:FACT]->()
+WHERE r.status IN ['superseded', 'revoked', 'conflicted'] AND r.idempotency_key IS NOT NULL
+SET r.idempotency_key = NULL
+"""
+
 WRITE_FACT_QUERY = """
 MERGE (s:Entity {norm_name: $s_norm_name, tenant_id: $tenant_id})
 ON CREATE SET s.id = $s_id,
@@ -52,6 +59,9 @@ CREATE (s)-[r:FACT {
     recorded_from: $now,
     recorded_to: NULL,
     source_agent_id: $source_agent_id,
+    subject_written: $subject_written,
+    object_written: $object_written,
+    session_id: $session_id,
     dataset_id: $dataset_id,
     created_at: $now
 }]->(o)
@@ -87,6 +97,7 @@ WHERE r.status = 'active'
 SET r.status = 'superseded',
     r.valid_until = $now,
     r.recorded_to = $now,
+    r.idempotency_key = NULL,
     r.superseded_by = $new_id
 REMOVE r._lock
 RETURN r.id AS id
@@ -100,6 +111,7 @@ WHERE old_r.status = 'active' AND ($scope IS NULL OR old_r.scope = $scope)
 SET old_r.status = 'superseded',
     old_r.valid_until = $now,
     old_r.recorded_to = $now,
+    old_r.idempotency_key = NULL,
     old_r.superseded_by = $fact_id
 REMOVE old_r._lock
 
@@ -143,6 +155,9 @@ CREATE (s)-[r:FACT {
     recorded_from: $now,
     recorded_to: NULL,
     source_agent_id: $source_agent_id,
+    subject_written: $subject_written,
+    object_written: $object_written,
+    session_id: $session_id,
     dataset_id: $dataset_id,
     created_at: $now,
     previous_version_id: $old_id
@@ -156,16 +171,14 @@ WHERE r.status = 'active'
   AND ($is_system = true OR r.scope IN $active_scopes)
 SET r.status = 'revoked',
     r.description = NULL,
+    r.subject_written = NULL,
+    r.object_written = NULL,
     r.embedding = NULL,
     r.predicate = 'REVOKED',
     r.valid_until = $now,
-    r.recorded_to = $now
+    r.recorded_to = $now,
+    r.idempotency_key = NULL
 RETURN r.id AS id
-"""
-
-FIND_ENTITY_QUERY = """
-MATCH (e:Entity {name: $name, tenant_id: $tenant_id})
-RETURN e.id AS id, e.name AS name, e.tenant_id AS tenant_id, e.created_at AS created_at, e.embedding AS embedding
 """
 
 SEARCH_FACT_VECTOR_QUERY = """
@@ -274,7 +287,10 @@ SET r.status = 'revoked',
     r.predicate = 'REVOKED',
     r.valid_until = $now,
     r.recorded_to = $now,
+    r.idempotency_key = NULL,
     r.description = NULL,
+    r.subject_written = NULL,
+    r.object_written = NULL,
     r.embedding = NULL
 RETURN count(r) AS revoked_count
 """
@@ -331,13 +347,14 @@ FOREACH (_ IN CASE WHEN should_supersede THEN [1] ELSE [] END |
     SET existing.status = 'superseded',
         existing.valid_until = $now,
         existing.recorded_to = $now,
+        existing.idempotency_key = NULL,
         existing.superseded_by = $fact_id
 )
 
 FOREACH (_ IN CASE WHEN is_duplicate THEN [] ELSE [1] END |
     CREATE (s)-[r:FACT {
         id: $fact_id,
-        idempotency_key: $idempotency_key,
+        idempotency_key: CASE WHEN should_conflict THEN NULL ELSE $idempotency_key END,
         predicate: $predicate,
         description: $description,
         embedding: $rel_emb,
@@ -354,6 +371,9 @@ FOREACH (_ IN CASE WHEN is_duplicate THEN [] ELSE [1] END |
         recorded_from: $now,
         recorded_to: NULL,
         source_agent_id: $source_agent_id,
+        subject_written: $subject_written,
+        object_written: $object_written,
+        session_id: $session_id,
         dataset_id: $dataset_id,
         created_at: $now
     }]->(o)
@@ -370,6 +390,7 @@ RETURN s, res_r AS r, o, is_duplicate, should_conflict
 GRAPH_SNAPSHOT_NODES_QUERY = """
 MATCH (n:Entity)
 WHERE ($tenant_id IS NULL OR n.tenant_id = $tenant_id)
+  AND EXISTS { MATCH (n)-[r:FACT]-() WHERE {filter_clause} }
 RETURN n.id AS id, n.name AS name, n.kind AS kind, n.tenant_id AS tenant_id,
        n.embedding IS NOT NULL AS has_embedding
 LIMIT 500
@@ -380,24 +401,9 @@ MATCH (s:Entity)-[r:FACT]->(t:Entity)
 WHERE {filter_clause}
 RETURN r.id AS id, s.id AS source, t.id AS target, r.predicate AS predicate,
        r.description AS description, r.scope AS scope, r.confidence AS confidence,
-       r.status AS status, r.valid_from AS valid_from, r.valid_until AS valid_until
+       r.status AS status, r.valid_from AS valid_from, r.valid_until AS valid_until,
+       r.tenant_id AS tenant_id
 LIMIT 1000
-"""
-
-SEARCH_ENTITIES_PREFIX_QUERY = """
-MATCH (e:Entity {tenant_id: $tenant_id})
-WHERE $prefix = '' OR toLower(e.name) STARTS WITH toLower($prefix)
-RETURN e.id AS id, e.name AS name, e.tenant_id AS tenant_id, e.created_at AS created_at, e.embedding AS embedding
-LIMIT $limit
-"""
-
-ADD_ENTITY_QUERY = """
-MERGE (e:Entity {name: $name, tenant_id: $tenant_id})
-ON CREATE SET e.id = $id,
-              e.embedding = $embedding,
-              e.created_at = $now,
-              e.updated_at = $now
-RETURN e.id AS id, e.name AS name, e.tenant_id AS tenant_id, e.created_at AS created_at, e.embedding AS embedding
 """
 
 RETROSPECTIVE_FACTS_QUERY = """
@@ -427,9 +433,27 @@ RETURN startNode(e).id AS s_id, startNode(e).name AS s_name,
        e.id AS edge_id, e.predicate AS predicate,
        e.description AS description, e.confidence AS confidence,
        e.trust_weight AS trust_weight, e.scope AS scope,
-       e.created_at AS created_at
+       e.created_at AS created_at, e.valid_from AS valid_from
 ORDER BY e.confidence DESC, e.created_at DESC
 LIMIT $limit_1hop
+"""
+
+# Everything saved in a period, including facts replaced since; forgotten ones stay out
+RECORDED_BETWEEN_QUERY = """
+MATCH (s:Entity)-[e:FACT]->(t:Entity)
+WHERE e.tenant_id = $tenant_id
+  AND e.status IN ['active', 'superseded']
+  AND ($active_scopes IS NULL OR e.scope IN $active_scopes)
+  AND ($since IS NULL OR e.created_at >= $since)
+  AND ($until IS NULL OR e.created_at < $until)
+RETURN s.id AS s_id, s.name AS s_name, t.id AS t_id, t.name AS t_name,
+       e.id AS edge_id, e.predicate AS predicate,
+       e.description AS description, e.confidence AS confidence,
+       e.trust_weight AS trust_weight, e.scope AS scope,
+       e.status AS status, e.valid_from AS valid_from, e.valid_until AS valid_until,
+       e.created_at AS created_at
+ORDER BY e.created_at DESC
+LIMIT $limit
 """
 
 TRAVERSAL_2HOP_EXPANSION_QUERY = """
@@ -446,6 +470,7 @@ RETURN s.id AS s_id, s.name AS s_name,
        startNode(e1).name AS e1_src, endNode(e1).name AS e1_dst,
        e1.id AS e1_id, e1.predicate AS e1_pred, e1.confidence AS e1_conf,
        e1.scope AS e1_scope, e1.created_at AS e1_created, e1.description AS e1_desc,
+       e1.valid_from AS e1_valid_from, e2.valid_from AS e2_valid_from,
        startNode(e2).name AS e2_src, endNode(e2).name AS e2_dst,
        e2.id AS e2_id, e2.predicate AS e2_pred, e2.confidence AS e2_conf,
        e2.scope AS e2_scope, e2.created_at AS e2_created, e2.description AS e2_desc
@@ -496,6 +521,28 @@ WITH DISTINCT e, vector.similarity.cosine(e.embedding, $query_vec) AS score
 ORDER BY score DESC
 RETURN e.id AS id, e.name AS name, score
 LIMIT $top_k
+"""
+
+# Compares every fact the caller may read. The vector index would pick its top matches across all
+# tenants and scopes first, so other tenants' facts could push out the caller's.
+# Neo4j maps cosine similarity to 0..1; this returns the plain value.
+SEMANTIC_FACTS_QUERY = """
+MATCH (s:Entity)-[e:FACT]->(t:Entity)
+WHERE e.tenant_id = $tenant_id
+  AND ($active_scopes IS NULL OR e.scope IN $active_scopes)
+  AND e.embedding IS NOT NULL
+  AND ((e.status = 'active' AND e.valid_from <= $now AND (e.valid_until IS NULL OR e.valid_until > $now))
+       OR ($include_superseded AND e.status = 'superseded'))
+WITH s, e, t, 2 * vector.similarity.cosine(e.embedding, $query_vec) - 1 AS similarity
+WHERE similarity >= $min_similarity
+RETURN s.id AS s_id, s.name AS s_name, t.id AS t_id, t.name AS t_name,
+       e.id AS edge_id, e.predicate AS predicate,
+       e.description AS description, e.confidence AS confidence,
+       e.trust_weight AS trust_weight, e.scope AS scope,
+       e.status AS status, e.valid_from AS valid_from, e.valid_until AS valid_until,
+       e.created_at AS created_at, similarity
+ORDER BY similarity DESC
+LIMIT $limit
 """
 
 SEMANTIC_SEED_FALLBACK_FACT_QUERY = """

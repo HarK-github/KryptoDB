@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import os
 import tempfile
 from pathlib import Path
-from unittest.mock import MagicMock
 
 from kryptodb.core.identity.authentication import Authenticator
 from kryptodb.infrastructure.audit_ledger import AuditLedger

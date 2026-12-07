@@ -21,20 +21,15 @@ import json
 import logging
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 # Add project root to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from kryptodb.agent_runtime.langgraph.graph import (
     AgentState,
     create_intent_classifier_node,
-    create_recall_node,
-    create_reasoning_node,
-    create_extraction_node,
-    create_direct_write_node,
-    get_compiled_graph,
     extract_facts_from_messages,
 )
 from kryptodb.core.retrieval import retrieval_service
@@ -121,7 +116,6 @@ def run_replay(live: bool = False, debug: bool = False):
             print(f"Could not load live LLM: {exc}. Running with stubbed fallback.")
 
     classifier_node = create_intent_classifier_node(llm=llm)
-    extraction_node = create_extraction_node(llm=llm)
 
     conversation_history: List[Any] = []
     accumulated_recalled_facts: List[Dict[str, Any]] = []

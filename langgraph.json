@@ -3,7 +3,7 @@
     "."
   ],
   "graphs": {
-    "kryptodb_agent": "./kryptodb/agent/graph.py:get_compiled_graph"
+    "kryptodb_agent": "./kryptodb/agent_runtime/langgraph/graph.py:get_compiled_graph"
   },
   "env": ".env"
 }

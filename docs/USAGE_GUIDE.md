@@ -19,7 +19,7 @@ KryptoDB is a **scoped, temporal, cryptographically verifiable knowledge-graph m
                 │  RequestContext + PolicyEngine + FilterBuilder        │
                 │  MemoryService  (propose, correct, forget, summarize) │
                 │  RetrievalService (Hybrid RRF + Multi-hop + Rerank)   │
-                │  EntityResolver (exact + Block-then-LLM AliasArbiter) │
+                │  EntityResolver (rules, then LLM name judge)          │
                 │  EntitySummarizer (degree >= 3 Hub EntityProfile)     │
                 └─────────────────────────┬─────────────────────────────┘
                                           │  kryptodb/core/ports.py
@@ -45,11 +45,11 @@ KryptoDB is a **scoped, temporal, cryptographically verifiable knowledge-graph m
 2. **Write Policy (`validate_proposal`):**
    Rejects vague predicates (e.g., `RELATED_TO`) and verifies quotation grounding when `quote_substring` / `source_event_id` is supplied.
 3. **Entity Resolution (`EntityResolver`):**
-   - **Stage 1:** Exact normalized name + compatible entity type auto-merges deterministically.
-   - **Stage 2:** Near matches (edit distance, prefix, vector similarity, or shared-token blocking) produce `POSSIBLE_SAME_AS` candidates. When an optional `AliasArbiter` callback is configured, it arbitrates candidates with two safety invariants: omitted candidates fall back to singletons, and incompatible types or `< 0.90` confidence merges are split back to singletons.
+   - Names that differ only in case, articles, hyphens or company endings are the same.
+   - For similar names the model compares the conversation with the stored facts. If it is unsure, the names stay separate and the result contains a `name_question`; answer it with `POST /v1/memory/names`.
 4. **Cardinality & Atomic Concurrency (`propose_atomic`):**
-   - **`Cardinality.ONE`** (e.g., `LIVES_IN`, `WORKS_FOR`, `LEAD_ARCHITECT`, `USES`): Executed in a **single Neo4j transaction** that acquires a lock on the subject `:Entity` (`SET s._write_lock = true`), checks active edges, and atomically deduplicates, supersedes (when `confidence >= existing.confidence`), or flags a `conflicted` edge.
-   - **`Cardinality.MANY`** (e.g., `MEMBER_OF`, `HAS_SKILL`, `OWNS`): Multiple active edges coexist.
+   - **`Cardinality.ONE`** (e.g., `LIVES_IN`, `WORKS_FOR`, `LEAD_ARCHITECT`): Executed in a **single Neo4j transaction** that acquires a lock on the subject `:Entity` (`SET s._write_lock = true`), checks active edges, and atomically deduplicates, supersedes (when `confidence >= existing.confidence`), or flags a `conflicted` edge.
+   - **`Cardinality.MANY`** (e.g., `MEMBER_OF`, `HAS_SKILL`, `OWNS`, `USES`): Multiple active edges coexist.
 5. **Hub Entity Summarizer (`EntitySummarizer`):**
    When an entity's active incident `:FACT` degree reaches `KRYPTODB_HUB_SUMMARY_MIN_DEGREE` (default `3`), `EntitySummarizer` builds an `EntityProfile` (`summary`, `time_range_start`, `time_range_end`, `key_facts`, `source_fact_ids`) and persists it (`profile_json` in plaintext mode; `AES-256-GCM` sealed `profile_ct` with `AAD = kdb:v1:{scope}:{entity_id}:profile` in encrypted mode).
 
@@ -112,10 +112,10 @@ curl -s -X POST http://localhost:8000/admin/api-keys \
   }'
 ```
 
-**2. Propose a fact (`POST /api/v1/memory/propose`):**
+**2. Propose a fact (`POST /v1/memory/propose`):**
 
 ```bash
-curl -s -X POST http://localhost:8000/api/v1/memory/propose \
+curl -s -X POST http://localhost:8000/v1/memory/propose \
   -H "Authorization: Bearer <AGENT_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -127,10 +127,10 @@ curl -s -X POST http://localhost:8000/api/v1/memory/propose \
   }'
 ```
 
-**3. Search memory (`POST /api/v1/memory/search`):**
+**3. Search memory (`POST /v1/memory/search`):**
 
 ```bash
-curl -s -X POST http://localhost:8000/api/v1/memory/search \
+curl -s -X POST http://localhost:8000/v1/memory/search \
   -H "Authorization: Bearer <AGENT_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -142,9 +142,9 @@ curl -s -X POST http://localhost:8000/api/v1/memory/search \
 ```
 
 **4. Correct, forget, or GDPR-erase a user:**
-- `PATCH /api/v1/memory/{id}` — supersede a fact with a corrected value
-- `DELETE /api/v1/memory/{id}` — revoke a single fact
-- `DELETE /api/v1/users/{user_id}/memories` — revoke all facts and purge `:Event` / `:Episode` nodes for `user_id`
+- `PATCH /v1/memory/{id}` — supersede a fact with a corrected value
+- `DELETE /v1/memory/{id}` — revoke a single fact
+- `DELETE /v1/users/{user_id}/memories` — revoke all facts and purge `:Event` / `:Episode` nodes for `user_id`
 - `GET /healthz` — health check (also surfaces non-sensitive `plaintext_audit` counts in encrypted mode)
 
 ---
@@ -190,6 +190,7 @@ from kryptodb.core.retrieval.traversal import MultiHopTraverser, configure_trave
 from kryptodb.infrastructure.embeddings.sentence_transformer import LocalSentenceEmbedder
 from kryptodb.infrastructure.neo4j import queries as q
 from kryptodb.infrastructure.neo4j.client import neo4j_client
+from kryptodb.infrastructure.neo4j.entity_names import Neo4jEntityNames
 from kryptodb.infrastructure.neo4j.plaintext_retriever import PlaintextNeo4jRetriever
 from kryptodb.infrastructure.neo4j.store import Neo4jMemoryStore
 
@@ -204,11 +205,11 @@ configure_hybrid_search(neo4j_client, {
 configure_traversal(q.TRAVERSAL_1HOP_QUERY, q.TRAVERSAL_2HOP_EXPANSION_QUERY)
 
 # 2. Wire adapters
-embedder = LocalSentenceEmbedder(allow_fallback=True)
+embedder = LocalSentenceEmbedder()
 store = Neo4jMemoryStore(client=neo4j_client)
 memory = MemoryService(
     store=store,
-    entity_resolver=EntityResolver(),
+    entity_resolver=EntityResolver(store, Neo4jEntityNames(neo4j_client), embedder=embedder),
     entity_summarizer=EntitySummarizer(storage_mode="plaintext"),
 )
 retriever = PlaintextNeo4jRetriever(
@@ -274,5 +275,5 @@ In encrypted mode, `PlaintextAuditScanner` automatically runs on the configured 
 | `KRYPTODB_ENCRYPTED_SCOPES` | `default,research,engineering` | Scopes whose `RAMVectorIndex` is rebuilt on daemon startup. |
 | `KRYPTODB_AUDIT_INTERVAL_SECONDS` | `300` | Interval for background `PlaintextAuditScanner` in encrypted mode. |
 | `KRYPTODB_HUB_SUMMARY_MIN_DEGREE` | `3` | Minimum active `:FACT` degree before `EntitySummarizer` writes an `EntityProfile`. |
-| `KRYPTODB_USE_REAL_EMBEDDINGS` | `0` | Set `1` to load HuggingFace `SentenceTransformer` + `CrossEncoder` instead of deterministic fallback. |
+| `KRYPTODB_USE_REAL_EMBEDDINGS` | `0` | Set `1` to search by meaning with a local `SentenceTransformer` model (`uv sync --extra embeddings`, then run `scripts/reembed.py` once). With `0`, search matches words only. |
 | `NEO4J_URI` / `NEO4J_USER` / `NEO4J_PASSWORD` | `bolt://localhost:7687` | Neo4j connection settings. |

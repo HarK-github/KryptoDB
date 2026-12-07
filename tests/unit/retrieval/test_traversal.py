@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import pytest
 from unittest.mock import MagicMock
-from datetime import datetime, timezone
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.retrieval.traversal import MultiHopTraverser

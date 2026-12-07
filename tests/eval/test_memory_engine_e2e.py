@@ -10,14 +10,12 @@ Validates the 6 Core Memory Invariants recommended by Proxima:
 """
 import uuid
 import pytest
-from datetime import datetime, timezone
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import HumanMessage
 
 from kryptodb.agent_runtime.langgraph.graph import get_compiled_graph
 from kryptodb.infrastructure.neo4j.client import neo4j_client
-from kryptodb.core.memory.turn_analysis import TurnAnalyzer, SegmentType
 from kryptodb.core.memory.delta_extractor import extract_state_deltas, shift_date_string
-from kryptodb.core.memory.predicates import PredicateRegistry, Cardinality
+from kryptodb.core.memory.predicates import Cardinality
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +109,7 @@ def test_eval_cardinality_invariants():
     from kryptodb.core.memory.predicates import predicate_registry
 
     assert predicate_registry.get_cardinality("LEAD_ARCHITECT") == Cardinality.ONE
-    assert predicate_registry.get_cardinality("USES") == Cardinality.ONE
+    assert predicate_registry.get_cardinality("USES") == Cardinality.MANY
     assert predicate_registry.get_cardinality("PRODUCTION_CUTOVER_DATE") == Cardinality.ONE
 
     assert predicate_registry.get_cardinality("EXHIBITS") == Cardinality.MANY

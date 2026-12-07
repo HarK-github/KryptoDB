@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.memory.conflicts import ConflictAction, ConflictEngine
@@ -14,7 +14,7 @@ from kryptodb.infrastructure.neo4j.queries import (
     REVOKE_FACT_QUERY,
     WRITE_FACT_QUERY,
 )
-from kryptodb.infrastructure.neo4j.store import _norm_entity_name
+from kryptodb.core.memory.entity_names import normalize_entity_name
 
 
 class _StubStore:
@@ -22,10 +22,10 @@ class _StubStore:
         self._active = active
 
     def find_active_by_subject_predicate(self, subject: str, predicate: str, context: RequestContext) -> List[MemoryRecord]:
-        norm_s = _norm_entity_name(subject)
+        norm_s = normalize_entity_name(subject)
         return [
             r for r in self._active
-            if _norm_entity_name(r.subject) == norm_s and r.predicate == predicate.upper()
+            if normalize_entity_name(r.subject) == norm_s and r.predicate == predicate.upper()
         ]
 
 

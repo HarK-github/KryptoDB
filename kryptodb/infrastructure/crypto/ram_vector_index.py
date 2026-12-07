@@ -46,10 +46,6 @@ class RAMVectorIndex:
                 return True
             return False
 
-    def clear_scope(self, scope: str) -> None:
-        with self._lock:
-            self._scopes.pop(scope, None)
-
     def count(self, scope: Optional[str] = None) -> int:
         with self._lock:
             if scope is not None:

@@ -1,16 +1,7 @@
-"""Infrastructure-layer concrete ML model and embedding service implementations."""
+"""Embedding model adapters."""
 
 from __future__ import annotations
 
-from kryptodb.infrastructure.embeddings.sentence_transformer import (
-    CrossEncoderReranker,
-    LocalSentenceEmbedder,
-)
-from kryptodb.infrastructure.embeddings.service import EmbeddingService, embedding_service
+from kryptodb.infrastructure.embeddings.sentence_transformer import LocalSentenceEmbedder
 
-__all__ = [
-    "CrossEncoderReranker",
-    "EmbeddingService",
-    "LocalSentenceEmbedder",
-    "embedding_service",
-]
+__all__ = ["LocalSentenceEmbedder"]

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import pytest
-from datetime import datetime, timezone
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
 from kryptodb.core.ports import Event, EpisodeSummary
-from tests.fakes import FakeMemoryStore, FakeEventStore, FakeEmbedder, FakeReranker
+from tests.fakes import FakeMemoryStore, FakeEventStore, FakeEmbedder
 
 
 def test_fake_memory_store_lifecycle_and_multihop():

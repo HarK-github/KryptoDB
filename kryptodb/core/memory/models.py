@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import uuid
 from enum import Enum
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict, Any
 from pydantic import BaseModel, Field
 
 class MemoryStatus(str, Enum):
@@ -48,3 +49,9 @@ class MemoryRecord(BaseModel):
     source_doc: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+def idempotency_key(tenant_id: str, scope: str, subject: str, predicate: str, obj: str) -> str:
+    """Identifies a fact by its content, so that writing it twice stores it once."""
+    parts = f"{tenant_id.lower()}:{scope.lower()}:{subject.strip().lower()}:{predicate}:{obj.strip().lower()}"
+    return hashlib.sha256(parts.encode("utf-8")).hexdigest()

@@ -7,35 +7,24 @@ Covers:
 
 from __future__ import annotations
 
-import json
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List
 
-import pytest
 from langchain_core.messages import HumanMessage, AIMessage
 
-from kryptodb.core.context import RequestContext, create_system_context
+from kryptodb.core.context import RequestContext
 from kryptodb.core.memory.delta_extractor import (
     DeltaAction,
-    ProposedMutation,
     extract_state_deltas,
-    parse_flexible_date,
     shift_date_string,
     FactItem,
 )
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus, MemoryType
+from kryptodb.core.memory.models import MemoryStatus
 from kryptodb.core.memory.memory_service import MemoryService
 from kryptodb.core.memory.predicates import Cardinality, predicate_registry
-from kryptodb.core.memory.turn_analysis import FakeTurnAnalyzer, SegmentType, TurnAnalysisResult
+from kryptodb.core.memory.turn_analysis import FakeTurnAnalyzer, SegmentType
 from kryptodb.agent_runtime.langgraph.graph import (
     AgentState,
-    create_agent_graph,
-    get_compiled_graph,
-    create_intent_classifier_node,
-    create_extraction_node,
     conflict_resolution_node,
-    create_direct_write_node,
 )
 from tests.fakes import FakeEmbedder, FakeMemoryStore
 
@@ -50,7 +39,7 @@ class StubExtractionLLM:
                 self.facts = facts
 
             def invoke(self, messages):
-                from kryptodb.core.memory.delta_extractor import FactItem, FactExtractionPatch
+                from kryptodb.core.memory.delta_extractor import FactExtractionPatch
                 return FactExtractionPatch(facts=[
                     FactItem(
                         subject=f["subject"],
@@ -58,6 +47,8 @@ class StubExtractionLLM:
                         obj=f["obj"],
                         description=f.get("description", f"{f['subject']} {f['predicate']} {f['obj']}"),
                         quote=f.get("quote", f["obj"]),
+                        replaces=f.get("replaces"),
+                        replaces_because=f.get("replaces_because"),
                     )
                     for f in self.facts
                 ])
@@ -161,7 +152,9 @@ class TestProjectTitanSequence:
 
         # Extract state deltas conditioned on prior state
         t2_llm = StubExtractionLLM([
-            {"subject": "Project Titan", "predicate": "USES", "obj": "CockroachDB"},
+            {"subject": "Project Titan", "predicate": "USES", "obj": "CockroachDB",
+             "replaces": 1 + next(i for i, f in enumerate(prior_facts) if f["predicate"] == "USES"),
+             "replaces_because": "we had to migrate the database to CockroachDB"},
             {"subject": "Project Titan", "predicate": "DEPLOYED_ON", "obj": "AWS us-east-1 and eu-central-1"},
             {"subject": "Project Titan", "predicate": "PRODUCTION_CUTOVER_DATE", "obj": "November 24"},
         ])
@@ -189,6 +182,7 @@ class TestProjectTitanSequence:
                 context=context,
                 scope=scope,
                 quote_substring=m.quote,
+                replaces=m.supersedes_fact_id,
             )
 
         # Verify old PostgreSQL 16 is SUPERSEDED, CockroachDB is ACTIVE

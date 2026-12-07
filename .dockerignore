@@ -18,8 +18,12 @@ ui/node_modules/
 ui/.next/
 ui/out/
 
-# Runtime data (never bake into image)
-data/audit.db
+# Secrets and runtime data (never bake into image)
+data/
+*.key
+*-key.txt
+*.zip
+*.tar.gz
 daemon.log
 .daemon.pid
 kryptodb-scope-keys.json

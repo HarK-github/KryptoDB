@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 # docker-entrypoint.sh — KryptoDB container entrypoint
 # Supports two modes:
-#   web  (default) — FastAPI daemon + static frontend served at /
-#   mcp            — stdio MCP server that connects to $KRYPTODB_URL
+#   web  (default) — FastAPI daemon on port 8000
+#   mcp            — stdio MCP server; uses Neo4j and the API-key database in /data directly
 set -e
 
 MODE="${1:-web}"
@@ -29,7 +29,7 @@ fi
 
 case "$MODE" in
     web)
-        echo "Starting KryptoDB web daemon (FastAPI + static frontend)..."
+        echo "Starting KryptoDB web daemon ..."
         exec uvicorn kryptodb.daemon.app:app \
             --host 0.0.0.0 \
             --port 8000 \

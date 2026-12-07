@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import time
@@ -30,9 +29,8 @@ from fastapi import FastAPI
 from kryptodb.core.context import RequestContext
 from kryptodb.core.memory.memory_service import memory_service
 from kryptodb.core.retrieval.hybrid_search import hybrid_search_engine
-from kryptodb.core.retrieval.ranking import AttributedMemoryResult, PathReranker
+from kryptodb.core.retrieval.ranking import AttributedMemoryResult
 from kryptodb.core.retrieval.service import retrieval_service
-from kryptodb.core.retrieval.traversal import multihop_traverser
 from kryptodb.daemon.app import wire_runtime_services
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 from kryptodb.infrastructure.neo4j.schema import ensure_schema

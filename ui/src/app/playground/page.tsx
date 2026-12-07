@@ -1,64 +1,24 @@
 'use client'
 import AgentActivityModal from '../ChatPopup'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import Link from 'next/link'
+import { useCallback, useEffect, useState } from 'react'
 import {
-    Activity,
-    AlertCircle,
-    ArrowDownToLine,
-    ArrowUpRight,
-    Bot,
-    Check,
-    ChevronDown,
-    ChevronRight,
-    CircleHelp,
-    Clipboard,
-    Command,
-    Database,
-    Download,
-    FileCode2,
-    Filter,
-    Gauge,
-    GitBranch,
-    GripHorizontal,
-    KeyRound,
-    Layers,
-    LayoutDashboard,
-    Lock,
-    LogOut,
-    Maximize2,
-    Menu,
-    Move,
-    Network,
-    PanelRight,
-    Play,
-    Plus,
-    RefreshCw,
-    RotateCcw,
-    Search,
-    Send,
-    Settings2,
-    Shield,
-    SlidersHorizontal,
-    Sparkles,
-    Terminal,
-    Timer,
-    Trash2,
-    Unlock,
-    X,
-    Zap,
+    Activity, AlertCircle, Bot, Check, ChevronRight, Clipboard, GitBranch, KeyRound, Layers,
+    Menu, Network, Play, Plus, RefreshCw, Search, Shield, Sparkles, Trash2, X,
 } from 'lucide-react'
+import {
+    apiFetch, errorDetail, getApiKey, normalizeAgents, postJson, setActiveAgent, setApiKey as saveApiKey,
+    type BackendAgent, type GraphNode, type Selection,
+} from '@/lib/api'
+import type { TraversalStep } from '../GraphExplorer'
 
-type View = 'Graph Explorer' | 'Agents & Access' | 'Config / Ontology' | 'Audit Log' | 'MCP Setup'
-
-type Node = { id: string; label: string; scope: string; x: number; y: number; kind: string; tenant_id?: string; embedding_status?: string }
+type View = 'Graph Explorer' | 'Agents & Keys' | 'Audit Log'
 
 const nav: { label: View; icon: typeof Network }[] = [
     { label: 'Graph Explorer', icon: Network },
-    { label: 'Agents & Access', icon: Bot },
-    { label: 'Config / Ontology', icon: SlidersHorizontal },
+    { label: 'Agents & Keys', icon: Bot },
     { label: 'Audit Log', icon: Activity },
-    { label: 'MCP Setup', icon: Terminal },
 ]
 
 function StatusDot({ status = 'active' }: { status?: string }) { return <span className={`status-dot ${status}`} aria-label={status} /> }
@@ -71,44 +31,20 @@ function Button({ children, className = '', onClick, title, style, disabled }: {
 import dynamic from 'next/dynamic'
 const LiveGraph = dynamic(() => import('../GraphExplorer'), { ssr: false })
 
-const API_BASE = process.env.NEXT_PUBLIC_KRYPTODB_URL || (typeof window !== 'undefined' ? `http://${window.location.hostname}:8000` : 'http://127.0.0.1:8000')
-
-function apiFetch(path: string, init: RequestInit = {}) {
-    const apiKey = typeof window !== 'undefined' ? (window.localStorage.getItem('kryptodb_api_key') || '') : ''
-    const headers = new Headers(init.headers)
-    if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`)
-    return fetch(`${API_BASE}${path}`, { ...init, headers })
-}
-
-type BackendAgent = {
-    id: string
-    allowed_scopes: string[]
-    tenant_id?: string
-    status?: string
-    initials: string
-}
-
-function normalizeAgents(data: unknown): BackendAgent[] {
-    const records = Array.isArray(data) ? data : Object.values((data || {}) as Record<string, any>)
-    const seen = new Set<string>()
-    return records
-        .filter((agent: any) => agent && typeof agent.id === 'string' && agent.id.trim())
-        .map((agent: any) => ({
-            ...agent,
-            id: agent.id.trim(),
-            allowed_scopes: Array.isArray(agent.allowed_scopes) ? agent.allowed_scopes.filter(Boolean) : (agent.scopes || []),
-            initials: agent.id.trim().slice(0, 2).toUpperCase(),
-        }))
-        .filter((agent: BackendAgent) => !seen.has(agent.id) && seen.add(agent.id))
-}
-
 type ProvenanceStep = {
     hop: number
     source: string
     predicate: string
     target: string
     edge_id: string
+    scope: string
+    confidence: number
+    status: string
 }
+
+type ApiKeyRecord = { key_id: string; agent_id: string; role?: string; status?: string; scopes?: string[] }
+
+type AuditEvent = { seq?: number; timestamp?: string; actor?: string; action?: string; scope?: string; outcome?: string }
 
 type SearchResult = {
     fact_id: string
@@ -131,17 +67,18 @@ type PredicateDef = {
 /* ========================================================================= */
 /* Inspector Component                                                      */
 /* ========================================================================= */
-function Inspector({ node, onClose, onRevokeFact }: { node: any | null; onClose: () => void; onRevokeFact?: (factId: string) => void }) {
+function Inspector({ node, onClose, onRevokeFact }: { node: Selection | null; onClose: () => void; onRevokeFact: (fact: Extract<Selection, { type: 'fact' }>) => void }) {
     if (!node) return null;
 
-    const isEdge = Boolean(node.predicate && node.source && node.target);
+    const fact = node.type === 'fact' ? node : null
+    const title = node.type === 'fact' ? `${node.sourceName} ${node.predicate} ${node.targetName}` : node.name || node.id
 
     return (
         <aside className="inspector">
             <div className="inspector-head">
                 <div>
-                    <span className="eyebrow">{isEdge ? 'Fact inspector' : 'Node inspector'}</span>
-                    <h2>{node.label || node.name || node.id}</h2>
+                    <span className="eyebrow">{fact ? 'Fact inspector' : 'Node inspector'}</span>
+                    <h2>{title}</h2>
                 </div>
                 <Button title="Close inspector" onClick={onClose}><X size={15} /></Button>
             </div>
@@ -149,39 +86,33 @@ function Inspector({ node, onClose, onRevokeFact }: { node: any | null; onClose:
             <div className="inspector-state">
                 <Network size={16} />
                 <div>
-                    <strong>{isEdge ? 'Attributed Graph Fact' : 'Plaintext Entity'}</strong>
-                    <span>{isEdge ? `Traversable in Cypher 2-Hop Engine` : 'Vector Indexed (384-dim Cosine)'}</span>
+                    <strong>{node.type === 'fact' ? 'Attributed Graph Fact' : (node.embedding_status?.includes('Encrypted') ? 'Encrypted Entity' : 'Entity Node')}</strong>
+                    <span>{node.type === 'fact' ? `Traversable in Cypher 2-Hop Engine` : (node.embedding_status || 'Vector Indexed (384-dim Cosine)')}</span>
                 </div>
             </div>
 
             <div className="field-list">
-                <div><span>{isEdge ? 'fact_id' : 'node_id'}</span><code>{node.id}</code></div>
-                <div><span>tenant_id</span><code>{node.tenant_id || 'default'}</code></div>
-                {isEdge ? (
+                <div><span>{fact ? 'fact_id' : 'node_id'}</span><code>{node.id}</code></div>
+                {node.tenant_id && <div><span>tenant_id</span><code>{node.tenant_id}</code></div>}
+                {node.type === 'fact' ? (
                     <>
-                        <div>
-                            <span>cardinality</span>
-                            <span className={`cardinality-badge ${node.cardinality?.toLowerCase() === 'one' ? 'one' : 'many'}`}>
-                                {node.cardinality || 'MANY'}
-                            </span>
-                        </div>
                         <div><span>status</span><code style={{ color: node.status === 'active' ? 'var(--accent)' : '#f59e0b' }}>{node.status || 'active'}</code></div>
-                        <div><span>confidence</span><code>{Math.round((node.confidence ?? 1) * 100)}%</code></div>
+                        {node.confidence !== undefined && <div><span>confidence</span><code>{Math.round(node.confidence * 100)}%</code></div>}
+                        <div><span>scope</span><ScopeChip name={node.scope} /></div>
+                        {node.valid_from && <div><span>validity</span><code>{`${node.valid_from.slice(0, 10)} → ${node.valid_until ? node.valid_until.slice(0, 10) : '∞'}`}</code></div>}
                     </>
                 ) : (
                     <>
-                        <div><span>kind</span><code>{node.kind || node.type || 'Entity'}</code></div>
-                        <div><span>embeddings</span><code>{node.embedding_status || '384-dim (Cosine)'}</code></div>
+                        <div><span>kind</span><code>{node.kind || 'Entity'}</code></div>
+                        {node.embedding_status && <div><span>embeddings</span><code>{node.embedding_status}</code></div>}
                     </>
                 )}
-                <div><span>scope</span><ScopeChip name={node.scope || 'default'} /></div>
-                <div><span>validity</span><code>{node.valid_from ? `${node.valid_from.slice(0, 10)} → ${node.valid_until ? node.valid_until.slice(0, 10) : '∞'}` : '∞ active'}</code></div>
             </div>
 
-            {isEdge && onRevokeFact && (
+            {fact && fact.status === 'active' && (
                 <div style={{ padding: '12px 16px' }}>
                     <Button 
-                        onClick={() => onRevokeFact(node.id)}
+                        onClick={() => onRevokeFact(fact)}
                         className="primary" 
                         style={{ width: '100%', background: '#ef4444', borderColor: '#ef4444' }}
                     >
@@ -193,7 +124,7 @@ function Inspector({ node, onClose, onRevokeFact }: { node: any | null; onClose:
             <div className="inspector-section">
                 <span className="eyebrow">Properties</span>
                 {Object.entries(node)
-                    .filter(([k]) => !['x', 'y', 'vx', 'vy', 'fx', 'fy', 'index', '__bckgDimensions', 'lastTraversedTime', 'label', 'kind', '__indexColor'].includes(k))
+                    .filter(([k, v]) => v != null && !['type', 'label', 'color', 'size'].includes(k))
                     .map(([k, v]) => (
                         <div className="edge-row" key={k}>
                             <GitBranch size={14} />
@@ -243,31 +174,23 @@ function ProposeFactModal({
         setLoading(true)
         setError('')
         try {
-            const res = await apiFetch('/api/v1/memory/write', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    subject: subject.trim(),
-                    predicate: predicate.trim(),
-                    object: object.trim(),
-                    scope: scope.trim() || 'default',
-                    confidence: Number(confidence),
-                    description: description.trim() || undefined
-                })
+            const res = await postJson('/api/v1/memory/write', {
+                subject: subject.trim(),
+                predicate: predicate.trim(),
+                object: object.trim(),
+                scope: scope.trim() || 'default',
+                confidence: Number(confidence),
+                description: description.trim() || undefined
             })
-
-            if (!res.ok) {
-                const errData = await res.json()
-                throw new Error(errData.detail || 'Failed to propose fact')
-            }
+            if (!res.ok) throw new Error(await errorDetail(res))
 
             onFactProposed()
             onClose()
             setSubject('')
             setObject('')
             setDescription('')
-        } catch (err: any) {
-            setError(err.message || 'An error occurred')
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'An error occurred')
         } finally {
             setLoading(false)
         }
@@ -378,17 +301,30 @@ function ProposeFactModal({
 /* ========================================================================= */
 /* GraphExplorer with Hybrid Search & Provenance Drawer                      */
 /* ========================================================================= */
-function GraphExplorer({ selected, onSelect }: any) {
+async function searchMemory(query: string, maxHops: number, topK: number): Promise<{ results: SearchResult[]; latency: number }> {
+    const startedAt = performance.now()
+    const res = await postJson('/api/v1/memory/search', { query, max_hops: maxHops, top_k: topK })
+    if (!res.ok) throw new Error(await errorDetail(res))
+    const results: SearchResult[] = await res.json()
+    return { results, latency: Math.round(performance.now() - startedAt) }
+}
+
+function GraphExplorer({ selected, onSelect, storageMode }: { selected: Selection | null; onSelect: (selection: Selection | null) => void; storageMode?: string }) {
     const [searchQuery, setSearchQuery] = useState('')
     const [maxHops, setMaxHops] = useState(2)
     const [topK, setTopK] = useState(5)
     const [searching, setSearching] = useState(false)
     const [searchResults, setSearchResults] = useState<SearchResult[]>([])
     const [activeResultIdx, setActiveResultIdx] = useState<number | null>(null)
-    const [activeTraversal, setActiveTraversal] = useState<any[]>([])
+    const [activeTraversal, setActiveTraversal] = useState<TraversalStep[]>([])
+    const [refreshKey, setRefreshKey] = useState(0)
     const [predicates, setPredicates] = useState<PredicateDef[]>([])
     const [proposeOpen, setProposeOpen] = useState(false)
-    const [notice, setNotice] = useState('')
+    const [notice, setNotice] = useState<{ text: string; failed?: boolean } | null>(null)
+    const showNotice = (text: string, failed = false) => {
+        setNotice({ text, failed })
+        setTimeout(() => setNotice(null), failed ? 6000 : 3000)
+    }
     const [lastLatency, setLastLatency] = useState<number | null>(null)
 
     useEffect(() => {
@@ -401,36 +337,19 @@ function GraphExplorer({ selected, onSelect }: any) {
     }, [])
 
     const handleSearch = async (e?: React.FormEvent) => {
-        if (e) e.preventDefault()
+        e?.preventDefault()
         if (!searchQuery.trim()) return
 
         setSearching(true)
-        const t0 = performance.now()
         try {
-            const res = await apiFetch('/api/v1/memory/search', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    query: searchQuery.trim(),
-                    max_hops: Number(maxHops),
-                    top_k: Number(topK)
-                })
-            })
-            const t1 = performance.now()
-            setLastLatency(Math.round(t1 - t0))
-
-            if (res.ok) {
-                const data: SearchResult[] = await res.json()
-                setSearchResults(data)
-                if (data.length > 0) {
-                    selectResult(0, data)
-                }
-            } else {
-                setSearchResults([])
-            }
+            const { results, latency } = await searchMemory(searchQuery.trim(), maxHops, topK)
+            setLastLatency(latency)
+            setSearchResults(results)
+            if (results.length > 0) selectResult(0, results)
+            else showNotice('No matching facts found.')
         } catch (err) {
-            console.error('Search failed:', err)
             setSearchResults([])
+            showNotice(`Search failed: ${(err as Error).message}`, true)
         } finally {
             setSearching(false)
         }
@@ -441,36 +360,32 @@ function GraphExplorer({ selected, onSelect }: any) {
         const res = results[index]
         if (!res) return
 
-        // Format traversal steps for canvas particle replay
-        const steps = res.provenance_path.map(step => ({
-            edgeId: step.edge_id,
-            sourceId: step.source,
-            targetId: step.target
-        }))
-        setActiveTraversal(steps)
+        setActiveTraversal(res.provenance_path.map(step => ({ edgeId: step.edge_id })))
 
-        // Select the primary target node in the inspector
-        const finalStep = res.provenance_path[res.provenance_path.length - 1]
-        if (finalStep) {
+        const last = res.provenance_path.at(-1)
+        if (last) {
             onSelect({
-                id: finalStep.target,
-                label: finalStep.target,
-                kind: 'Entity',
-                scope: 'default'
+                type: 'fact', id: last.edge_id, sourceName: last.source, targetName: last.target,
+                predicate: last.predicate, scope: last.scope, confidence: last.confidence, status: last.status,
             })
         }
     }
 
-    const handleRevoke = async (factId: string) => {
+    const handleRevoke = async (fact: Extract<Selection, { type: 'fact' }>) => {
         try {
-            const res = await apiFetch(`/api/v1/memory/revoke/${factId}`, { method: 'DELETE' })
-            if (res.ok) {
-                setNotice(`Fact ${factId} revoked.`)
-                setTimeout(() => setNotice(''), 3000)
-                onSelect(null)
-            }
-        } catch (e) {
-            console.error(e)
+            const res = await apiFetch(`/api/v1/memory/revoke/${encodeURIComponent(fact.id)}`, {
+                method: 'DELETE',
+                // Admins see every tenant; the API ignores this header for other keys
+                headers: fact.tenant_id ? { 'X-Tenant-ID': fact.tenant_id } : undefined,
+            })
+            if (!res.ok) throw new Error(await errorDetail(res))
+            showNotice(`Revoked: ${fact.sourceName} ${fact.predicate} ${fact.targetName}`)
+            setSearchResults(prev => prev.filter(r => !r.provenance_path.some(step => step.edge_id === fact.id)))
+            setActiveResultIdx(null)
+            setRefreshKey(k => k + 1)
+            onSelect(null)
+        } catch (err) {
+            showNotice(`Not revoked: ${(err as Error).message}`, true)
         }
     }
 
@@ -519,15 +434,15 @@ function GraphExplorer({ selected, onSelect }: any) {
             </div>
 
             <div className="stats-strip">
-                <div><span>Hop Bound</span><strong style={{ fontVariantNumeric: 'tabular-nums' }}>2 Hops (Cycle-Free)</strong></div>
-                <div><span>Index Strategy</span><strong style={{ fontVariantNumeric: 'tabular-nums' }}>Hybrid RRF (Dense + BM25)</strong></div>
+                <div><span>Hop Bound</span><strong style={{ fontVariantNumeric: 'tabular-nums' }}>{maxHops} Hop{maxHops > 1 ? 's' : ''} (Cycle-Free)</strong></div>
+                <div><span>Index Strategy</span><strong style={{ fontVariantNumeric: 'tabular-nums' }}>{storageMode === 'encrypted' ? 'Encrypted RAMVector + RRF' : 'Hybrid RRF (Dense + BM25)'}</strong></div>
                 <div><span>Search Latency</span><strong style={{ fontVariantNumeric: 'tabular-nums' }}>{lastLatency !== null ? `${lastLatency}` : '--'}<span className="unit">ms</span></strong></div>
-                <div className="stats-status"><StatusDot /> <span>Plaintext Graph Ready</span></div>
+                <div className="stats-status"><StatusDot status={storageMode ? 'active' : 'revoked'} /> <span>{storageMode === 'encrypted' ? 'Encrypted Graph Ready' : storageMode ? 'Plaintext Graph Ready' : 'Backend Offline'}</span></div>
             </div>
 
             {notice && (
-                <div style={{ position: 'absolute', top: 90, left: 20, zIndex: 30, background: '#1E7A56', color: '#fff', padding: '6px 14px', borderRadius: 4, fontSize: 12 }}>
-                    {notice}
+                <div style={{ position: 'absolute', top: 90, left: 20, zIndex: 30, background: notice.failed ? '#B42318' : '#1E7A56', color: '#fff', padding: '6px 14px', borderRadius: 8, boxShadow: '0 2px 8px rgba(22, 24, 29, 0.12)', fontSize: 12 }} role="status">
+                    {notice.text}
                 </div>
             )}
 
@@ -536,6 +451,7 @@ function GraphExplorer({ selected, onSelect }: any) {
                     selected={selected} 
                     onSelect={onSelect} 
                     activeTraversal={activeTraversal}
+                    refreshKey={refreshKey}
                 />
                 <Inspector 
                     node={selected} 
@@ -594,8 +510,8 @@ function GraphExplorer({ selected, onSelect }: any) {
                 onClose={() => setProposeOpen(false)}
                 predicates={predicates}
                 onFactProposed={() => {
-                    setNotice('Fact proposed successfully!')
-                    setTimeout(() => setNotice(''), 3000)
+                    showNotice('Fact saved.')
+                    setRefreshKey(k => k + 1)
                 }}
             />
         </section>
@@ -607,34 +523,26 @@ function GraphExplorer({ selected, onSelect }: any) {
 /* ========================================================================= */
 function AgentsView() {
     const [agents, setAgents] = useState<BackendAgent[]>([])
-    const [keys, setKeys] = useState<any[]>([])
-    const [apiKey, setApiKey] = useState(() => typeof window !== 'undefined' ? window.localStorage.getItem('kryptodb_api_key') || '' : '')
+    const [keys, setKeys] = useState<ApiKeyRecord[]>([])
+    const [apiKey, setApiKey] = useState(getApiKey)
     const [agentId, setAgentId] = useState('')
     const [scopes, setScopes] = useState('')
+    const [keyRole, setKeyRole] = useState<'reader' | 'writer' | 'admin'>('writer')
+    const [keyTenantId, setKeyTenantId] = useState('default')
     const [notice, setNotice] = useState('')
-    const [adminReady, setAdminReady] = useState(false)
 
-    const load = () => Promise.all([
+    const load = useCallback(() => Promise.all([
         apiFetch('/agents').then(r => r.ok ? r.json() : Promise.reject(new Error('Admin API key required'))),
         apiFetch('/admin/api-keys').then(r => r.ok ? r.json() : { keys: [] }),
     ]).then(([agentData, keyData]) => {
-        setAdminReady(true)
-        const list = normalizeAgents(agentData)
-        setAgents(list)
+        setAgents(normalizeAgents(agentData))
         setKeys(keyData.keys || [])
-        if (!agentId && list[0]) {
-            setAgentId(list[0].id)
-            setScopes((list[0].allowed_scopes || []).join(', '))
-        }
-    }).catch(e => {
-        setAdminReady(false)
-        setNotice(e.message)
-    })
+    }).catch((e: Error) => setNotice(e.message)), [])
 
-    useEffect(() => { load() }, [])
+    useEffect(() => { void load() }, [load])
 
     const saveKey = () => {
-        window.localStorage.setItem('kryptodb_api_key', apiKey.trim())
+        saveApiKey(apiKey.trim())
         setNotice('Credential saved in this browser.')
         load()
     }
@@ -644,32 +552,42 @@ function AgentsView() {
     const selectAgent = (id: string) => {
         const a = agents.find(item => item.id === id)
         setAgentId(id)
-        setScopes((a?.allowed_scopes || []).join(', '))
-        if (typeof window !== 'undefined') {
-            window.localStorage.setItem('kryptodb_active_agent', id)
-            window.dispatchEvent(new Event('kryptodb_active_agent_changed'))
-        }
+        if (!a) return // still typing, or a new agent
+        setScopes(a.allowed_scopes.join(', '))
+        if (a.tenant_id) setKeyTenantId(a.tenant_id)
+        setActiveAgent(id)
     }
 
     const updateScopes = async () => {
-        const r = await apiFetch('/admin/agents', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ agent_id: agentId, scopes: scopeList() })
-        })
-        setNotice(r.ok ? `Scopes updated for ${agentId}.` : 'Could not update scopes.')
+        if (!agentId.trim()) { setNotice('Please enter or select an Agent ID first.'); return }
+        const r = await postJson('/admin/agents', { agent_id: agentId.trim(), scopes: scopeList(), tenant_id: keyTenantId.trim() || 'default' })
+        setNotice(r.ok ? `Scopes updated for ${agentId.trim()}.` : 'Could not update scopes.')
         load()
     }
 
     const createKey = async () => {
-        const r = await apiFetch('/admin/api-keys', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ agent_id: agentId, tenant_id: 'default', role: 'writer', scopes: scopeList() })
-        })
+        if (!agentId.trim()) { setNotice('Please enter or select an Agent ID first.'); return }
+        const r = await postJson('/admin/api-keys', { agent_id: agentId.trim(), tenant_id: keyTenantId.trim() || 'default', role: keyRole, scopes: scopeList() })
         const data = await r.json()
         setNotice(r.ok ? `New API Key issued: ${data.api_key}` : (data.detail || 'Could not create key.'))
         load()
+    }
+
+    const [copiedId, setCopiedId] = useState<string | null>(null)
+
+    const copyMcpConfig = (targetAgent: string) => {
+        const cfg = JSON.stringify({
+            mcpServers: {
+                kryptodb: {
+                    command: 'uv',
+                    args: ['run', '--directory', '/absolute/path/to/KryptoDB', 'python', '-m', 'kryptodb.interfaces.mcp.server'],
+                    env: { KRYPTODB_API_KEY: `<API key issued to ${targetAgent || 'your-agent'}>` },
+                },
+            },
+        }, null, 2)
+        navigator.clipboard?.writeText(cfg)
+        setCopiedId(targetAgent)
+        setTimeout(() => setCopiedId(null), 1500)
     }
 
     const revokeKey = async (id: string) => {
@@ -679,8 +597,8 @@ function AgentsView() {
     }
 
     return (
-        <section className="view-content" style={{ maxWidth: 840 }}>
-            <ViewTitle title="Agents & Access" subtitle="Manage agent identities, scopes, and API key credentials." />
+        <section className="view-content" style={{ maxWidth: 880, margin: 0 }}>
+            <ViewTitle title="Agents & Keys" subtitle="Manage agent identities, scopes, API keys, and MCP client configs." />
 
             {/* Live Agents Grid */}
             <div className="live-agents-panel">
@@ -689,7 +607,7 @@ function AgentsView() {
                         <span className="eyebrow">Agent Identities</span>
                         <h2>{agents.length} Registered System Agents</h2>
                     </div>
-                    <span className="live-agents-state"><StatusDot /> Authenticated</span>
+                    <span className="live-agents-state"><StatusDot status={agents.length > 0 ? 'active' : 'pending'} /> {agents.length > 0 ? 'Authenticated' : 'Admin key required'}</span>
                 </div>
                 <div className="live-agents-grid">
                     {agents.map(agent => (
@@ -732,22 +650,22 @@ function AgentsView() {
                 <span className="eyebrow">Permissions & API Keys</span>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 12 }}>
                     <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                        <label style={{ width: 120 }}>Selected Agent:</label>
-                        <select 
-                            style={{ flex: 1, padding: '8px 12px', background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '2px', color: 'var(--ink)' }}
+                        <label style={{ minWidth: 120, whiteSpace: 'nowrap' }} htmlFor="agent-id">Agent:</label>
+                        <input
+                            id="agent-id"
+                            list="known-agents"
                             value={agentId}
                             onChange={e => selectAgent(e.target.value)}
-                        >
-                            {agents.map(a => (
-                                <option key={a.id} value={a.id}>
-                                    {a.id} (scopes: {(a.allowed_scopes || []).join(', ')})
-                                </option>
-                            ))}
-                        </select>
+                            placeholder="Choose an agent, or type a new name"
+                            style={{ flex: 1 }}
+                        />
+                        <datalist id="known-agents">
+                            {agents.map(a => <option key={a.id} value={a.id}>{a.allowed_scopes.join(', ')}</option>)}
+                        </datalist>
                     </div>
 
                     <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                        <label style={{ width: 120 }}>Allowed Scopes:</label>
+                        <label style={{ minWidth: 120, whiteSpace: 'nowrap' }}>Allowed Scopes:</label>
                         <input 
                             value={scopes} 
                             onChange={e => setScopes(e.target.value)} 
@@ -756,23 +674,48 @@ function AgentsView() {
                         />
                     </div>
 
+                    <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                        <label style={{ minWidth: 120, whiteSpace: 'nowrap' }}>Role &amp; Tenant:</label>
+                        <select
+                            value={keyRole}
+                            onChange={e => setKeyRole(e.target.value as 'reader' | 'writer' | 'admin')}
+                            style={{ padding: '8px 12px', background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '8px', boxShadow: '0 1px 3px rgba(22, 24, 29, 0.06)', color: 'var(--ink)' }}
+                        >
+                            <option value="reader">reader (read-only)</option>
+                            <option value="writer">writer (read/write/revoke)</option>
+                            <option value="admin">admin (full access)</option>
+                        </select>
+                        <input
+                            value={keyTenantId}
+                            onChange={e => setKeyTenantId(e.target.value)}
+                            placeholder="tenant_id (default)"
+                            style={{ flex: 1 }}
+                        />
+                    </div>
+
                     <div style={{ display: 'flex', gap: 8 }}>
                         <Button onClick={updateScopes} className="primary">Save Scopes</Button>
                         <Button onClick={createKey}><KeyRound size={13} /> Issue Agent API Key</Button>
                     </div>
 
-                    {keys.length > 0 && (
+                    {keys.filter(k => !k.status || k.status === 'active').length > 0 && (
                         <div style={{ marginTop: 14 }}>
-                            <strong style={{ fontSize: '0.9em' }}>Active Keys:</strong>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
-                                {keys.map(k => (
-                                    <div key={k.key_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.9em', padding: 8, background: 'var(--surface)', borderRadius: 4 }}>
+                            <strong style={{ fontSize: '0.9em' }}>Active Keys ({keys.filter(k => !k.status || k.status === 'active').length}):</strong>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8, maxHeight: 240, overflowY: 'auto' }}>
+                                {keys.filter(k => !k.status || k.status === 'active').map(k => (
+                                    <div key={k.key_id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.9em', padding: 8, background: 'var(--surface)', borderRadius: 8, boxShadow: '0 1px 2px rgba(22, 24, 29, 0.05)' }}>
                                         <div>
                                             <code>{k.key_id}</code>
-                                            <span style={{ marginLeft: 10, color: '#94a3b8' }}>Agent: <strong>{k.agent_id}</strong></span>
+                                            <span style={{ marginLeft: 10, color: 'var(--ink)' }}>Agent: <strong>{k.agent_id || '—'}</strong></span>
+                                            {k.role && <span style={{ marginLeft: 8, color: 'var(--accent)', fontSize: '0.85em' }}>[{k.role}]</span>}
                                             <span style={{ marginLeft: 10, color: '#64748b' }}>Scopes: {Array.isArray(k.scopes) ? k.scopes.join(', ') : 'default'}</span>
                                         </div>
-                                        <Button onClick={() => revokeKey(k.key_id)} title="Revoke key"><Trash2 size={12} /></Button>
+                                        <div style={{ display: 'flex', gap: 6 }}>
+                                            <Button onClick={() => copyMcpConfig(k.agent_id)} title="Copy MCP config JSON">
+                                                {copiedId === k.agent_id ? <Check size={12} /> : <Clipboard size={12} />} {copiedId === k.agent_id ? 'Copied MCP' : 'MCP JSON'}
+                                            </Button>
+                                            <Button onClick={() => revokeKey(k.key_id)} title="Revoke key"><Trash2 size={12} /></Button>
+                                        </div>
                                     </div>
                                 ))}
                             </div>
@@ -789,290 +732,81 @@ function ViewTitle({ title, subtitle, action }: { title: string; subtitle: strin
 }
 
 /* ========================================================================= */
-/* ConfigView (Ontology & Predicate Registry)                                */
+/* AuditView (Streamlined Live Hash-Chained Ledger)                          */
 /* ========================================================================= */
-function ConfigView() {
-    const [ontologyToml, setOntologyToml] = useState("Loading...")
-    const [predicates, setPredicates] = useState<PredicateDef[]>([])
-
-    useEffect(() => {
-        apiFetch('/ontology')
-            .then(res => res.json())
-            .then(data => {
-                setOntologyToml(data.content || '')
-                if (data.predicates) setPredicates(data.predicates)
-            })
-            .catch(() => setOntologyToml('Error loading ontology'))
-    }, [])
-
-    return (
-        <section className="view-content">
-            <ViewTitle 
-                title="Config / Ontology" 
-                subtitle="Predicate cardinality rules, schema normalization, and GraphRAG configuration." 
-            />
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.2fr) minmax(0, 1fr)', gap: 16, marginBottom: 20 }}>
-                {/* Predicate Registry Table */}
-                <div className="panel" style={{ padding: 16 }}>
-                    <div className="panel-title" style={{ marginBottom: 12 }}>
-                        <span><SlidersHorizontal size={15} /> Predicate Registry &amp; Cardinality</span>
-                    </div>
-                    <table style={{ width: '100%', textAlign: 'left', borderCollapse: 'collapse', fontSize: '0.85em' }}>
-                        <thead>
-                            <tr style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', color: '#94a3b8' }}>
-                                <th style={{ padding: '6px 4px' }}>Predicate</th>
-                                <th style={{ padding: '6px 4px' }}>Cardinality</th>
-                                <th style={{ padding: '6px 4px' }}>Conflict Behavior</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {predicates.map(p => (
-                                <tr key={p.name} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
-                                    <td style={{ padding: '6px 4px' }}><code>{p.name}</code></td>
-                                    <td style={{ padding: '6px 4px' }}>
-                                        <span className={`cardinality-badge ${p.cardinality?.toLowerCase() === 'one' ? 'one' : 'many'}`}>
-                                            {p.cardinality}
-                                        </span>
-                                    </td>
-                                    <td style={{ padding: '6px 4px', color: '#94a3b8', fontSize: '0.85em' }}>
-                                        {p.cardinality === 'ONE' ? 'Supersedes on new fact' : 'Coexists (1-to-N)'}
-                                    </td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </div>
-
-                {/* Schema TOML View */}
-                <div className="panel code-panel">
-                    <div className="panel-title">
-                        <span><FileCode2 size={15} /> ontology.toml</span>
-                        <span className="read-only">live registry</span>
-                    </div>
-                    <pre style={{ maxHeight: 380, overflowY: 'auto' }}>{ontologyToml}</pre>
-                </div>
-            </div>
-
-            {/* Runtime Controls */}
-            <div className="panel settings-panel" style={{ marginBottom: 16 }}>
-                <div className="panel-title"><span><Settings2 size={15} /> GraphRAG Engine Runtime Controls</span></div>
-                <div className="toggle-row">
-                    <div><strong>Storage Mode (Live /health)</strong><span>Configured via KRYPTODB_STORAGE_MODE (plaintext or AES-256-GCM encrypted) with background PlaintextAuditScanner</span></div>
-                    <button className="toggle on" disabled><span /></button>
-                </div>
-                <div className="toggle-row">
-                    <div><strong>Hybrid RRF Fusion (k=60)</strong><span>Combines Dense Vector Cosine (384d) with BM25 fulltext search</span></div>
-                    <button className="toggle on" disabled><span /></button>
-                </div>
-                <div className="toggle-row">
-                    <div><strong>2-Hop Traversal with Cycle Suppression</strong><span>Prevents A ➔ B ➔ A cyclic loops and starves no-hop paths</span></div>
-                    <button className="toggle on" disabled><span /></button>
-                </div>
-                <div className="toggle-row">
-                    <div><strong>Cardinality Contradiction Engine</strong><span>Protects ONE vs MANY predicates during concurrent writes</span></div>
-                    <button className="toggle on" disabled><span /></button>
-                </div>
-            </div>
-
-            <div className="infra-row">
-                <Infra name="Neo4j Graph" icon={<Database size={17} />} detail="bolt://localhost:7687" uptime="Plaintext / Indexes Active" memory="Vector & Fulltext" />
-                <Infra name="Memory Core" icon={<Zap size={17} />} detail="GraphRAG v0.2.0" uptime="RRF + 2-Hop Traversal" memory="Scale-Harmonized" />
-            </div>
-        </section>
-    )
+const AUDIT_ACTION_GROUPS: Record<string, string[]> = {
+    write: ['memory:write', 'propose_memory', 'mcp:propose_memory'],
+    revoke: ['memory:revoke', 'mcp:forget_memory', 'forget_encrypted_fact'],
 }
 
-function Infra({ name, icon, detail, uptime, memory }: { name: string; icon: React.ReactNode; detail: string; uptime: string; memory: string }) { 
-    return (
-        <div className="panel infra-card">
-            <div className="infra-icon">{icon}</div>
-            <div className="infra-title"><strong>{name}</strong><span><StatusDot /> healthy</span></div>
-            <code>{detail}</code>
-            <div className="infra-meta"><span><b>{uptime}</b></span><span><b>{memory}</b></span></div>
-        </div>
-    ) 
-}
-
-/* ========================================================================= */
-/* AuditView (Benchmark Scorecard & Stream)                                 */
-/* ========================================================================= */
 function AuditView() {
     const [filter, setFilter] = useState('all')
-    const [events, setEvents] = useState<any[]>([])
+    const [events, setEvents] = useState<AuditEvent[]>([])
+    const [error, setError] = useState('')
 
     useEffect(() => {
         apiFetch('/audit')
-            .then(res => res.ok ? res.json() : [])
-            .then(data => setEvents(Array.isArray(data) ? data : []))
-            .catch(err => console.error(err))
+            .then(async res => {
+                if (!res.ok) throw new Error(await errorDetail(res))
+                setEvents(await res.json())
+            })
+            .catch((e: Error) => setError(`The audit log could not be loaded: ${e.message}`))
     }, [])
 
-    const filtered = filter === 'all' ? events : events.filter((e) => e[2] === filter)
+    const filtered = filter === 'all'
+        ? events
+        : filter === 'denied'
+            ? events.filter((e) => (e.outcome || '') === 'denied')
+            : events.filter((e) => (AUDIT_ACTION_GROUPS[filter] ?? [filter]).includes(e.action || ''))
+
+    const deniedCount = events.filter((e) => e.outcome === 'denied' || e.outcome === 'blocked').length
 
     return (
         <section className="view-content">
             <ViewTitle 
-                title="Audit Log & Evaluation" 
-                subtitle="Evaluation benchmarks, latency spans, and verified graph memory traces." 
+                title="Audit Log" 
+                subtitle="Live hash-chained policy & memory ledger." 
                 action={
                     <div className="filter-row">
                         <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Filter audit events">
                             <option value="all">All event types</option>
-                            <option value="hybrid_search">Hybrid search queries</option>
-                            <option value="multihop_traversal_2hop">2-Hop traversals</option>
-                            <option value="propose_fact">Proposed facts</option>
-                            <option value="conflict_superseded">Conflict supersessions</option>
+                            <option value="write">Memory writes</option>
+                            <option value="revoke">Memory revocations</option>
+                            <option value="create_api_key">API key creation</option>
+                            <option value="revoke_api_key">API key revocation</option>
+                            <option value="denied">Denied / policy blocks</option>
                         </select>
                     </div>
                 } 
             />
 
-            {/* Gold Benchmark Evaluation Scorecard */}
-            <div className="benchmark-grid">
-                <div className="benchmark-card">
-                    <span className="benchmark-card-title">Mean Recall@10</span>
-                    <span className="benchmark-card-value">85.3%</span>
-                    <span className="benchmark-card-sub">Target &ge; 80% ✓</span>
-                </div>
-                <div className="benchmark-card">
-                    <span className="benchmark-card-title">Mean Precision@10</span>
-                    <span className="benchmark-card-value">64.4%</span>
-                    <span className="benchmark-card-sub">Top-K Dense + BM25</span>
-                </div>
-                <div className="benchmark-card">
-                    <span className="benchmark-card-title">Mean nDCG@10</span>
-                    <span className="benchmark-card-value">1.259</span>
-                    <span className="benchmark-card-sub">RRF Scale-Harmonized</span>
-                </div>
-                <div className="benchmark-card">
-                    <span className="benchmark-card-title">Hop Bound</span>
-                    <span className="benchmark-card-value">2 Hops</span>
-                    <span className="benchmark-card-sub">Cycle-Suppressed</span>
-                </div>
-                <div className="benchmark-card">
-                    <span className="benchmark-card-title">Pipeline Latency</span>
-                    <span className="benchmark-card-value">~44ms</span>
-                    <span className="benchmark-card-sub">End-to-End Search</span>
-                </div>
-            </div>
-
             <div className="panel audit-panel">
                 <div className="audit-top">
-                    <span>STREAM / MEMORY_EVENTS</span>
-                    <span><StatusDot /> tailing live</span>
+                    <span>HASH-CHAINED AUDIT LEDGER</span>
+                    <span><StatusDot status={deniedCount > 0 ? 'pending' : 'active'} /> {filtered.length} entries · {deniedCount} denied</span>
                 </div>
-                {filtered.map((event, i) => (
-                    <div className={`audit-row ${event[4] === 'blocked' ? 'blocked' : ''}`} key={i}>
-                        <code className="audit-time">{event[0]}</code>
-                        <code className="audit-agent">{event[1]}</code>
-                        <span className={`event-badge ${event[2]}`}>{event[2]}</span>
-                        <ScopeChip name={event[3]} />
-                        <span className="audit-result">
-                            {event[4] === 'blocked' ? (
-                                <><X size={13} /> blocked</>
-                            ) : event[4] === 'cascade' ? (
-                                <><RefreshCw size={13} /> conflict resolved</>
-                            ) : (
-                                <><Check size={13} /> allowed</>
-                            )}
-                        </span>
-                    </div>
-                ))}
-            </div>
-        </section>
-    )
-}
-
-/* ========================================================================= */
-/* McpView                                                                  */
-/* ========================================================================= */
-function McpView() {
-    const [agent, setAgent] = useState('')
-    const [apiKey, setApiKey] = useState('')
-    useEffect(() => {
-        if (typeof window !== 'undefined') {
-            setApiKey(window.localStorage.getItem('kryptodb_api_key') || '')
-        }
-    }, [])
-    const [copied, setCopied] = useState(false)
-    const [status, setStatus] = useState('idle')
-    const [fetchedAgents, setFetchedAgents] = useState<any[]>([])
-
-    useEffect(() => {
-        apiFetch('/agents')
-            .then(res => res.ok ? res.json() : [])
-            .then(data => {
-                const arr = normalizeAgents(data)
-                setFetchedAgents(arr)
-                if (arr.length > 0 && !arr.find((a: any) => a.id === agent)) setAgent(arr[0].id)
-            })
-            .catch(() => {})
-    }, [])
-
-    const config = `{"mcpServers":{"kryptodb":{"command":"uv","args":["run","python","-m","kryptodb.interfaces.mcp.server"],"env":{"AGENT_ID":"${agent}","KRYPTODB_API_KEY":"${apiKey || '<YOUR_API_KEY>'}","NEO4J_URI":"bolt://localhost:7687"}}}}`
-    const copy = () => { navigator.clipboard?.writeText(config); setCopied(true); setTimeout(() => setCopied(false), 1500) }
-    const test = async () => { setStatus('connecting'); try { const response = await apiFetch('/health'); setStatus(response.ok ? 'connected' : 'error'); } catch { setStatus('error') } }
-
-    return (
-        <section className="view-content mcp-view">
-            <ViewTitle title="MCP Setup" subtitle="Connect Claude Desktop, Cursor, or any MCP-compatible agent to KryptoDB." />
-            <div className="mcp-grid">
-                <div className="panel setup-panel">
-                    <div className="step">
-                        <span className="step-num">1</span>
-                        <div><strong>Choose an agent identity</strong><span>Requests will be scoped to this identity and tenant context.</span></div>
-                    </div>
-                    <div>
-                        <select 
-                            className="agent-select" 
-                            style={{ width: '100%', padding: '8px 12px', background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '2px', color: 'var(--ink)' }} 
-                            value={agent} 
-                            onChange={(e) => setAgent(e.target.value)} 
-                            aria-label="Choose agent identity"
-                        >
-                            {fetchedAgents.map((a) => <option key={a.id} value={a.id}>{a.id}</option>)}
-                        </select>
-                    </div>
-
-                    <div className="step">
-                        <span className="step-num">2</span>
-                        <div><strong>Copy the connection config</strong><span>Place into Claude Desktop or Cursor configuration.</span></div>
-                    </div>
-                    <div className="config-code">
-                        <Button onClick={copy} className="copy-button">
-                            {copied ? <Check size={14} /> : <Clipboard size={14} />} {copied ? 'Copied' : 'Copy JSON'}
-                        </Button>
-                        <pre>{config}</pre>
-                    </div>
-
-                    <div className="step">
-                        <span className="step-num">3</span>
-                        <div><strong>Verify the gateway</strong><span>Tests backend connection and graph index readiness.</span></div>
-                    </div>
-                    <Button onClick={test} className="primary test-button">
-                        <Play size={14} /> Test Gateway Health
-                    </Button>
-                    {status !== 'idle' && (
-                        <div className={`connection-status ${status}`}>
-                            <StatusDot status={status === 'connected' ? 'active' : status === 'error' ? 'revoked' : 'pending'} />
-                            {status === 'connected' ? 'Gateway Healthy' : status === 'error' ? 'Gateway Unavailable' : 'Checking Gateway…'}
+                {filtered.map((event, i) => {
+                    const outcome = event.outcome || 'allowed'
+                    const isDenied = outcome === 'denied' || outcome === 'blocked'
+                    return (
+                        <div className={`audit-row ${isDenied ? 'blocked' : ''}`} key={event.seq ?? i}>
+                            <code className="audit-time">{event.timestamp || ''}</code>
+                            <code className="audit-agent">{event.actor || 'system'}</code>
+                            <span className={`event-badge ${event.action || ''}`}>{event.action || 'event'}</span>
+                            <ScopeChip name={event.scope || 'default'} />
+                            <span className="audit-result">
+                                {isDenied ? (
+                                    <><X size={13} /> denied</>
+                                ) : (
+                                    <><Check size={13} /> {outcome}</>
+                                )}
+                            </span>
                         </div>
-                    )}
-                </div>
-
-                <div className="mcp-aside">
-                    <div className="gradient-card">
-                        <Terminal size={20} />
-                        <span className="eyebrow">Plaintext MCP Transport</span>
-                        <strong>Fast, 2-Hop Grounded, Attributed.</strong>
-                        <p>MCP tools <code>query_memory</code> and <code>propose_fact</code> connect directly to the GraphRAG pipeline.</p>
-                    </div>
-                    <div className="quick-links">
-                        <span className="eyebrow">Compatible Clients</span>
-                        <div><span>Claude Desktop</span><span>Cursor</span><span>Windsurf</span></div>
-                    </div>
-                </div>
+                    )
+                })}
+                {filtered.length === 0 && (
+                    <div style={{ padding: 20, color: 'var(--muted-foreground)', fontSize: 13 }}>{error || 'No audit events recorded yet.'}</div>
+                )}
             </div>
         </section>
     )
@@ -1081,46 +815,37 @@ function McpView() {
 /* ========================================================================= */
 /* CommandPalette                                                           */
 /* ========================================================================= */
-function CommandPalette({ onClose, onNavigate, onNodeSelect }: { onClose: () => void; onNavigate: (view: View) => void, onNodeSelect: (n: any) => void }) {
+function CommandPalette({ onClose, onNavigate, onNodeSelect }: { onClose: () => void; onNavigate: (view: View) => void, onNodeSelect: (selection: Selection) => void }) {
     const [query, setQuery] = useState('')
-    const [nodes, setNodes] = useState<any[]>([])
+    const [nodes, setNodes] = useState<GraphNode[]>([])
 
     useEffect(() => {
         apiFetch('/graph/snapshot')
-            .then(res => res.ok ? res.json() : { nodes: [], edges: [] })
-            .then(data => {
-                if (!data.nodes || !data.edges) return
-                const nodeMap = new Map()
-                data.nodes.forEach((n: any) => nodeMap.set(n.id, n))
-                data.edges.forEach((e: any) => {
-                    if (!nodeMap.has(e.source)) nodeMap.set(e.source, { id: e.source, kind: "Entity", scope: e.scope })
-                    if (!nodeMap.has(e.target)) nodeMap.set(e.target, { id: e.target, kind: "Entity", scope: e.scope })
-                })
-                setNodes(Array.from(nodeMap.values()))
-            })
+            .then(res => res.ok ? res.json() : { nodes: [] })
+            .then(data => setNodes(data.nodes))
             .catch(() => {})
     }, [])
 
     const baseActions = [
         { icon: Search, name: 'Query memory', subtitle: 'Run GraphRAG hybrid retrieval', shortcut: '↵', action: () => onNavigate('Graph Explorer') },
-        { icon: Plus, name: 'Propose fact', subtitle: 'Propose a new memory relation', shortcut: '⌘ ↵', action: () => onNavigate('Graph Explorer') },
-        { icon: Bot, name: 'Jump to Agents & Access', subtitle: 'Manage identities and API keys', shortcut: '⌘ 2', action: () => onNavigate('Agents & Access') },
-        { icon: SlidersHorizontal, name: 'Jump to Config / Ontology', subtitle: 'Predicate registry and rules', shortcut: '⌘ 3', action: () => onNavigate('Config / Ontology') },
-        { icon: Activity, name: 'Jump to Audit Log', subtitle: 'Evaluation metrics and traces', shortcut: '⌘ 4', action: () => onNavigate('Audit Log') }
+        { icon: Plus, name: 'Propose fact', subtitle: 'Propose a new memory relation', shortcut: '↵', action: () => onNavigate('Graph Explorer') },
+        { icon: Bot, name: 'Jump to Agents & Keys', subtitle: 'Manage identities, scopes, keys & MCP config', shortcut: '↵', action: () => onNavigate('Agents & Keys') },
+        { icon: Activity, name: 'Jump to Audit Log', subtitle: 'Hash-chained ledger and policy traces', shortcut: '↵', action: () => onNavigate('Audit Log') }
     ]
 
     const nodeActions = nodes.map(n => ({
         icon: Network,
+        id: n.id,
         name: n.name || n.id,
-        subtitle: `Plaintext Node • ${n.kind || n.type || 'Entity'} • ${n.scope || 'default'}`,
+        subtitle: n.kind || 'Entity',
         shortcut: '↵',
         action: () => {
             onNavigate('Graph Explorer')
-            onNodeSelect(n)
+            onNodeSelect({ type: 'node', ...n })
         }
     }))
 
-    const actions = [...baseActions, ...nodeActions]
+    const actions = [...baseActions.map(a => ({ ...a, id: a.name })), ...nodeActions]
     const shown = actions.filter((a) => `${a.name} ${a.subtitle}`.toLowerCase().includes(query.toLowerCase()))
 
     return (
@@ -1140,7 +865,7 @@ function CommandPalette({ onClose, onNavigate, onNodeSelect }: { onClose: () => 
                 <div className="palette-label">Actions &amp; Entities</div>
                 <div style={{ maxHeight: '300px', overflowY: 'auto' }}>
                     {shown.map((item) => (
-                        <button className="palette-item" key={item.name} onClick={() => { item.action(); onClose() }}>
+                        <button className="palette-item" key={item.id} onClick={() => { item.action(); onClose() }}>
                             <span className="palette-icon"><item.icon size={16} /></span>
                             <span><strong>{item.name}</strong><small>{item.subtitle}</small></span>
                             <Kbd>{item.shortcut}</Kbd>
@@ -1166,8 +891,21 @@ export default function Page() {
     const [view, setView] = useState<View>('Graph Explorer')
     const [palette, setPalette] = useState(false)
     const [mobileNav, setMobileNav] = useState(false)
-    const [selectedNode, setSelectedNode] = useState<any>(null)
+    const [selectedNode, setSelectedNode] = useState<Selection | null>(null)
     const [activityOpen, setActivityOpen] = useState(false)
+    const [healthInfo, setHealthInfo] = useState<{ status?: string; version?: string; storage_mode?: string; plaintext_audit?: { clean?: boolean; violation_count?: number } } | null>(null)
+    const [readyInfo, setReadyInfo] = useState<{ status?: string; neo4j?: boolean } | null>(null)
+
+    useEffect(() => {
+        apiFetch('/health')
+            .then(r => r.ok ? r.json() : null)
+            .then(data => { if (data) setHealthInfo(data) })
+            .catch(() => setHealthInfo(null))
+        apiFetch('/ready')
+            .then(r => r.ok ? r.json() : null)
+            .then(data => { if (data) setReadyInfo(data) })
+            .catch(() => setReadyInfo(null))
+    }, [])
 
     useEffect(() => {
         const handler = (e: KeyboardEvent) => {
@@ -1183,38 +921,43 @@ export default function Page() {
 
     return (
         <main className="app-shell">
-            <div className="bg-glow"></div>
 
             <aside className={`sidebar ${mobileNav ? 'mobile-open' : ''}`}>
                 <div className="brand">
-                    <div className="brand-mark">
-                        <img src="/icon.png" style={{ width: 17, height: 17, objectFit: 'contain' }} alt="KryptoDB Logo" />
-                    </div>
-                    <span>Krypto<span>DB</span></span>
+                    <Link href="/" className="brand-link" aria-label="KryptoDB home">
+                        <span className="brand-mark" aria-hidden="true">
+                            <Network size={16} strokeWidth={1.7} />
+                        </span>
+                        <span className="brand-wordmark"><em>Krypto</em><strong>DB</strong></span>
+                    </Link>
                     <Button className="mobile-close" onClick={() => setMobileNav(false)}><X size={15} /></Button>
-                </div>
-                <div className="workspace">
-                    <span className="eyebrow">Workspace</span>
-                    <div className="workspace-value"><span className="workspace-dot" /> KryptoDB / GraphRAG</div>
                 </div>
                 <nav>
                     <span className="nav-label">Observe</span>
-                    {nav.slice(0, 2).map(({ label, icon: Icon }) => (
+                    {nav.slice(0, 1).map(({ label, icon: Icon }) => (
                         <button key={label} className={view === label ? 'active' : ''} onClick={() => { setView(label); setMobileNav(false) }}>
-                            <Icon size={16} />{label}{label === 'Graph Explorer' && <span className="nav-pulse" />}
+                            <Icon size={16} />{label}{view === label && <span className="nav-pulse" />}
                         </button>
                     ))}
-                    <span className="nav-label">Configure</span>
-                    {nav.slice(2).map(({ label, icon: Icon }) => (
+                    <span className="nav-label">Govern</span>
+                    {nav.slice(1).map(({ label, icon: Icon }) => (
                         <button key={label} className={view === label ? 'active' : ''} onClick={() => { setView(label); setMobileNav(false) }}>
-                            <Icon size={16} />{label}
+                            <Icon size={16} />{label}{view === label && <span className="nav-pulse" />}
                         </button>
                     ))}
                 </nav>
                 <div className="sidebar-bottom">
                     <div className="security-note">
                         <Shield size={15} style={{ color: 'var(--accent)' }} />
-                        <div><strong>Plaintext GraphRAG</strong><span>Neo4j 2-Hop Active</span></div>
+                        <div>
+                            <strong>{healthInfo?.storage_mode === 'encrypted' ? 'Encrypted GraphRAG (v3)' : healthInfo?.storage_mode ? 'Plaintext GraphRAG' : 'Backend Offline'}</strong>
+                            <span>
+                                {readyInfo?.neo4j ? 'Neo4j Connected' : 'Neo4j Offline'}
+                                {healthInfo?.storage_mode === 'encrypted' && healthInfo?.plaintext_audit
+                                    ? ` · Audit: ${healthInfo.plaintext_audit.clean ? 'clean' : `${healthInfo.plaintext_audit.violation_count} violations`}`
+                                    : ''}
+                            </span>
+                        </div>
                     </div>
                 </div>
             </aside>
@@ -1226,7 +969,7 @@ export default function Page() {
                         <Search size={15} /><span>Search entities, memory, commands…</span><Kbd>⌘ K</Kbd>
                     </button>
                     <div className="top-actions">
-                        <div className="stream-status"><StatusDot /> <span>Live</span></div>
+                        <div className="stream-status"><StatusDot status={healthInfo?.status === 'ok' ? 'active' : 'revoked'} /> <span>{healthInfo?.status === 'ok' ? 'Live' : 'Offline'}</span></div>
                         <Button
                             title="Agent Activity"
                             onClick={() => setActivityOpen(true)}
@@ -1237,11 +980,9 @@ export default function Page() {
                     </div>
                 </header>
 
-                {view === 'Graph Explorer' && <GraphExplorer selected={selectedNode} onSelect={setSelectedNode} />}
-                {view === 'Agents & Access' && <AgentsView />}
-                {view === 'Config / Ontology' && <ConfigView />}
+                {view === 'Graph Explorer' && <GraphExplorer selected={selectedNode} onSelect={setSelectedNode} storageMode={healthInfo?.storage_mode} />}
+                {view === 'Agents & Keys' && <AgentsView />}
                 {view === 'Audit Log' && <AuditView />}
-                {view === 'MCP Setup' && <McpView />}
             </div>
 
             {palette && <CommandPalette onClose={() => setPalette(false)} onNavigate={setView} onNodeSelect={setSelectedNode} />}

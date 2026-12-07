@@ -111,15 +111,26 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 #### [`kryptodb/core/memory/delta_extractor.py`](../kryptodb/core/memory/delta_extractor.py)
 - **Purpose**: Extracts stateful deltas, pronoun resolutions, and temporal mathematical modifications from conversational turns using LLM structured output.
 - **Key Classes & Functions**:
-  - `ExtractedTriple`, `DeltaExtractionResult`: Structured output schemas.
+  - `FactItem`, `ProposedMutation`: Structured output schemas.
   - `extract_state_deltas(target_text, active_entity_state, temporal_anchor, recent_history, llm)`: Zero-shot prompt with strict canonical predicates (`RUNS`, `USES`, `DEPLOYED_ON`) and relative date calculation rules.
 
+#### [`kryptodb/core/memory/entity_names.py`](../kryptodb/core/memory/entity_names.py)
+- **Purpose**: Rules for comparing names without a model: `name_key`, `same_by_rule`, `may_be_same`, `similarity`.
+
+#### [`kryptodb/core/memory/name_judge.py`](../kryptodb/core/memory/name_judge.py)
+- **Purpose**: `LLMNameJudge` asks the model whether a name means a stored entity: same, different or unsure.
+
 #### [`kryptodb/core/memory/entity_resolution.py`](../kryptodb/core/memory/entity_resolution.py)
-- **Purpose**: Conservative identity resolution preventing incorrect node merges and identity bleed.
-- **Key Classes & Functions**:
-  - `normalize_entity_name(name: str) -> str`: Normalizes whitespace, casing, and punctuation.
-  - `EntityResolver`: Performs exact normalized match for auto-merge. For near-matches ($\ge 0.70$ sequence ratio or prefix match), marks `is_unknown_entity=True` and generates `"Did you mean X?"` clarification suggestions.
-- **Export**: `entity_resolver = EntityResolver()`.
+- **Purpose**: `EntityResolver` finds the entity a name means, or returns a question for the user. `confirm_same` and `confirm_different` record answers.
+
+#### [`kryptodb/infrastructure/neo4j/entity_names.py`](../kryptodb/infrastructure/neo4j/entity_names.py)
+- **Purpose**: `Neo4jEntityNames` stores which names belong to which entity, per tenant and scope.
+
+#### [`kryptodb/core/memory/sensitive.py`](../kryptodb/core/memory/sensitive.py)
+- **Purpose**: Recognises credentials (never stored) and health or ID facts (approval needed).
+
+#### [`kryptodb/agent_runtime/langgraph/name_questions.py`](../kryptodb/agent_runtime/langgraph/name_questions.py)
+- **Purpose**: Reads the user's reply to a question about a name.
 
 #### [`kryptodb/core/memory/turn_analysis.py`](../kryptodb/core/memory/turn_analysis.py)
 - **Purpose**: Discourse parsing decomposing complex multi-clause turns into typed atomic segments.
@@ -177,7 +188,7 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 - **Purpose**: Scale-harmonized composite reranking pipeline.
 - **Key Classes & Models**:
   - `AttributedMemoryResult`: Final structured memory item with provenance steps, confidence, final score, and citation tag.
-  - `PathReranker`: Computes normalized cross-encoder semantic score, mean path confidence, exponential recency decay, and a single controlled hop penalty.
+  - `PathReranker`: Computes relevance (shared words or similarity of meaning, whichever is higher), mean path confidence, exponential recency decay, and a single controlled hop penalty.
 - **Export**: `path_reranker = PathReranker()`.
 
 #### [`kryptodb/core/retrieval/memory_context.py`](../kryptodb/core/retrieval/memory_context.py)
@@ -193,9 +204,9 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
   - `format_provenance_chain(steps: Sequence[ProvenanceStep]) -> str`: Emits `(A)-[PRED]->(B)-[PRED]->(C)`.
 
 #### [`kryptodb/core/retrieval/query.py`](../kryptodb/core/retrieval/query.py)
-- **Purpose**: Deterministic, sub-millisecond query parsing extracting cleaned tokens, quoted terms, and temporal keywords without external LLM calls.
+- **Purpose**: Word lists and checks for questions, without LLM calls.
 - **Key Functions**:
-  - `parse_query(raw_query: str) -> ParsedQuery`.
+  - `is_retrospective_query(query: str) -> bool`: whether a question is about the past.
 
 ---
 
@@ -353,6 +364,7 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 #### [`kryptodb/interfaces/http/routes/v1_routes.py`](../kryptodb/interfaces/http/routes/v1_routes.py)
 - **Purpose**: Official unified GraphRAG REST endpoints mounted under `/v1`:
   - `POST /v1/memory/propose`: Proposes and validates candidate facts.
+  - `POST /v1/memory/names`: Records the answer to a question about a name.
   - `POST /v1/memory/search`: GraphRAG search (RRF + 2-hop + composite reranking).
   - `GET /v1/memory`: Filtered listing of memory facts.
   - `GET /v1/memory/{id}`: Memory inspection by ID.
@@ -412,9 +424,6 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 
 ## 6. Background Workers (`kryptodb/workers/`)
 
-#### [`kryptodb/workers/embedding_retry.py`](../kryptodb/workers/embedding_retry.py)
-- **Purpose**: Background daemon worker polling the `EmbeddingQueue` to compute and attach dense vector embeddings to newly created entities and facts.
-
 #### [`kryptodb/workers/plaintext_audit.py`](../kryptodb/workers/plaintext_audit.py)
 - **Purpose**: Zero-crypto isolation audit scanner inspecting Neo4j for unencrypted fact leaks and validating property allowlists.
 
@@ -463,7 +472,7 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 - **Purpose**: Migration utility decrypting legacy encrypted `:FACT` blobs into native plaintext Neo4j properties (`--dry-run` and `--live`).
 
 #### [`scripts/reembed.py`](../scripts/reembed.py)
-- **Purpose**: Utility computing dense vector embeddings for all existing plaintext entities and facts in Neo4j.
+- **Purpose**: Recomputes the vectors of all stored entities, facts and episodes with the real model. Run once after turning on `KRYPTODB_USE_REAL_EMBEDDINGS`.
 
 #### [`scripts/eval_ablations.py`](../scripts/eval_ablations.py)
 - **Purpose**: Step 4 multi-hop GraphRAG ablation runner comparing Flat Vector-Only vs Hybrid (Vector+BM25) vs Full Pipeline (Hybrid+2-Hop Traversal+Cross-Encoder). Also supports `--storage-mode encrypted`.

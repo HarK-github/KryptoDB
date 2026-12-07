@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import MagicMock
 
 from kryptodb.core.filters import FilterBuilder
-from kryptodb.core.retrieval.hybrid_search import reciprocal_rank_fusion, HybridSearchEngine
+from kryptodb.core.retrieval.hybrid_search import reciprocal_rank_fusion
 from kryptodb.core.retrieval.traversal import MultiHopTraverser
-from kryptodb.core.retrieval.ranking import PathReranker, AttributedMemoryResult
-from kryptodb.core.retrieval.service import RetrievalService
+from kryptodb.core.retrieval.ranking import PathReranker
 
 def test_reciprocal_rank_fusion():
     vector_results = [

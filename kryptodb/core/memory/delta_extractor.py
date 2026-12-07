@@ -14,7 +14,10 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
-from kryptodb.core.memory.predicates import predicate_registry
+from kryptodb.core.memory.conversation import copied_from_context, spoken_by_user
+from kryptodb.core.memory.predicates import ALSO_KNOWN_AS, predicate_registry
+from kryptodb.core.memory.sensitive import Sensitivity
+from kryptodb.core.retrieval.time_range import describe_calendar, local_now
 
 logger = logging.getLogger("kryptodb.core.memory.delta_extractor")
 
@@ -38,6 +41,23 @@ class FactItem(BaseModel):
     description: Optional[str] = Field(default=None, description="Optional textual description")
     quote: Optional[str] = Field(default=None, description="Verbatim quotation substring from user text")
     confidence: float = Field(default=1.0, description="Confidence score in [0.0, 1.0]")
+    same_entity: bool = Field(
+        default=False,
+        description="True only if the text says that subject and object are two names for one and the same person or thing",
+    )
+    sensitivity: Sensitivity = Field(
+        default=Sensitivity.NONE,
+        description=(
+            "credential: the object is a password, PIN, key or card number. health: about the physical or mental health, "
+            "treatment, allergies or pregnancy of a person. identity: a government ID number or biometric data. none: anything else"
+        ),
+    )
+    replaces: Optional[int] = Field(
+        default=None, description="Number of the known fact that stopped being true because of this one; null if none did"
+    )
+    replaces_because: Optional[str] = Field(
+        default=None, description="With replaces: the words of the text, copied exactly, that say that something changed"
+    )
 
 
 class FactExtractionPatch(BaseModel):
@@ -110,6 +130,7 @@ class ProposedMutation(BaseModel):
     quote: Optional[str] = Field(default=None, description="Verbatim quote span from user message")
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     supersedes_fact_id: Optional[str] = Field(default=None, description="Fact ID to supersede if known")
+    sensitivity: Sensitivity = Sensitivity.NONE
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
     def to_fact_dict(self) -> Dict[str, Any]:
@@ -125,13 +146,9 @@ class ProposedMutation(BaseModel):
             "action": self.action.value,
             "old_obj": self.old_obj,
             "supersedes_fact_id": self.supersedes_fact_id,
+            "sensitivity": self.sensitivity.value,
             "metadata": self.metadata,
         }
-
-
-class DeltaExtractionResult(BaseModel):
-    mutations: List[ProposedMutation] = Field(default_factory=list)
-    reasoning: Optional[str] = Field(default=None)
 
 
 MONTH_NAMES = {
@@ -218,6 +235,56 @@ def _match_registered_predicate(clause: str) -> Optional[Tuple[str, str, str]]:
 
 _PREPOSITIONS = frozenset({"by", "for", "in", "of", "on", "to", "with"})
 
+# What a model may call "Bob moved to Berlin" instead of LIVES_IN
+_MISREAD_MOVES = frozenset({"MOVED_TO", "RELOCATED_TO", "RUNS", "USES"})
+
+
+def _is_change_of_home(fact: Dict[str, Any], homes: List[Dict[str, Any]]) -> bool:
+    """True if someone with a known home is said to have moved, whatever the model called it.
+
+    Without LIVES_IN the new home would not replace the old one.
+    """
+    subject = str(fact.get("subject") or "").casefold()
+    return (
+        fact.get("predicate") in _MISREAD_MOVES
+        and bool(re.search(r"\b(?:moved|relocated)\b", str(fact.get("quote") or ""), re.IGNORECASE))
+        and any(str(home.get("subject") or "").casefold() == subject for home in homes)
+    )
+
+
+def _full_quote(quote: str, text: str) -> str:
+    """Puts back the words a model left out of a quote ("I use ... Postgres", "I use Postgres").
+
+    Returns the quote unchanged if its words are not all in the text in this order; the write policy then refuses it.
+    """
+    wanted = re.findall(r"\w+", quote.casefold())
+    if quote.strip() in text or len(wanted) < 2:
+        return quote
+    found: List[Any] = []
+    for word in re.finditer(r"\w+", text):
+        if len(found) < len(wanted) and word.group(0).casefold() == wanted[len(found)]:
+            found.append(word)
+    return text[found[0].start():found[-1].end()] if len(found) == len(wanted) else quote
+
+
+def _read_relations(fact: Dict[str, Any], text: str, known_facts: List[Dict[str, Any]]) -> None:
+    """Turns the model's remarks about a fact into a predicate and the id of the fact it replaces."""
+    ends = {str(fact.get("subject") or "").casefold(), str(fact.get("obj") or "").casefold()}
+    if fact.pop("same_entity", False) and "user" not in ends:  # "my name is ..." is a fact about the user
+        fact.update(predicate=ALSO_KNOWN_AS, description=None)
+
+    def plain(value: Any) -> str:
+        return " ".join(str(value or "").casefold().split())
+
+    number, because = fact.pop("replaces", None), plain(fact.pop("replaces_because", None))
+    if not number or not 1 <= number <= len(known_facts):
+        return
+    if not because or because not in plain(text):
+        logger.info("Keeping an older fact: the message does not say that it changed")
+        return
+    old = known_facts[number - 1]
+    fact.update(supersedes_fact_id=old["id"], old_obj=old.get("object", old.get("obj")), old_scope=old.get("scope"))
+
 
 def extract_facts_from_messages(
     messages: List[Any],
@@ -226,6 +293,7 @@ def extract_facts_from_messages(
     user_scope: str = "AUTO",
     target_text: Optional[str] = None,
     recent_history: Optional[List[str]] = None,
+    known_facts: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Extracts structured FactItem objects from user factual statements."""
     from langchain_core.messages import HumanMessage, SystemMessage
@@ -265,26 +333,47 @@ def extract_facts_from_messages(
                     "- Object: The specific target entity, property, attribute, or value directly mentioned in the text (e.g. 'EntityB', 'ComponentY', 'Version1.0'). Never use placeholders like 'value', 'Object', or 'none'.\n"
                     "- Quote: An exact verbatim substring of the user's message providing direct evidence for the triple.\n"
                     "- Compound Clauses: Decompose compound sentences and relative clauses (e.g., 'A depends on B, which connects to C') into separate triples so no clause is dropped.\n"
-                    "- Co-Reference & Entity Normalization: When prior conversation context is provided, resolve pronouns ('She', 'He', 'It', 'They') and title aliases ('Dr. Smith' -> 'Jane Smith') to their canonical full entity names established in prior turns. Normalize equivalent entity mentions to the established subject name from prior turns (e.g. 'auth database' -> 'auth service', or 'payments repo' -> 'payments service' when referring to the same component).\n"
-                    "- Canonical State Predicates: Normalize state-change verbs (such as UPGRADED_TO, MIGRATED_TO, OPERATES, SWITCHED_TO) into canonical state predicates (RUNS or USES).\n"
+                    "- Names: Replace pronouns and descriptions such as 'the service' with the name they stand for in the conversation. Otherwise write every name exactly as the text does, even if a longer or different one is known: who or what a name means is decided later.\n"
+                    "- Speaker: The person who wrote the text ('I', 'me', 'my') is always called 'User', even if their name is known. If they say their name, that is one more fact: User HAS_NAME 'PersonX'. 'We' and 'our team' stand for a group: write its name if the conversation makes clear which one it is, otherwise describe it from outside ('User's team', 'User's family').\n"
+                    "- Two Names: If the text says that two names mean the same person or thing ('PersonX is PersonY's nickname', 'ABC stands for NameZ', 'by X I mean Y'), return one fact with both names and same_entity true. Roles, types and properties ('PersonX is the CTO') are not names.\n"
+                    "- Changes: The known facts are given for one purpose: to find those that the text makes untrue. Set replaces only if the text itself says that something changed, stopped or was wrong ('switched from A to B', 'no longer', 'instead', 'actually it is'), and then also use the predicate of the known fact. Someone can use, own, like or know many things at once, so another one of them replaces nothing. Extract nothing from the known facts.\n"
+                    "- Software State Changes: When a system, service or other software was upgraded, migrated or switched, use RUNS or USES. Never use these for a person's whereabouts.\n"
+                    "- Moves: When a person moved or relocated to a place, use LIVES_IN ('PersonX moved to CityY' -> PersonX LIVES_IN CityY). A person moving to a team, role or employer is not a change of home: use MEMBER_OF, HAS_ROLE or WORKS_FOR.\n"
+                    "- Temporary States: Facts that hold for a limited time (absences, travel, duty rosters, temporary roles) are facts too; never skip them. Name the state in the predicate and put the period in the object as absolute dates, worked out from the calendar below ('PersonX is on call tomorrow' -> PersonX ON_CALL 'YYYY-MM-DD'; for longer periods 'YYYY-MM-DD to YYYY-MM-DD').\n"
+                    "- Completeness: Every factual sentence must yield at least one triple.\n"
                     "- Strictly ground all triples in the text and context: NEVER invent, hallucinate, or copy entities, projects, or values not explicitly present in the text or context.\n"
-                    "- Do NOT extract questions, opinions, or hypotheticals."
+                    "- Preferences: What someone likes, dislikes or prefers is a fact about them (PersonX DISLIKES 'ThingY').\n"
+                    "- Do NOT extract questions, other opinions, or hypotheticals.\n"
+                    f"CALENDAR: {describe_calendar(local_now())}"
                 )
             )
+            known = [f for f in known_facts or [] if f.get("id") and f.get("status", "active") == "active"]
+            known_lines = [f"{f.get('subject')} {f.get('predicate')} {f.get('object', f.get('obj'))}" for f in known]
             if recent_history:
                 history_lines = "\n".join(f"- {h.strip()}" for h in recent_history if h and h.strip())
                 human_text = (
-                    f"Prior conversation context:\n{history_lines}\n\n"
+                    f"Prior conversation context (only for working out what words refer to; extract nothing from it):\n{history_lines}\n\n"
                     f"Current statement to extract facts from:\n{user_text}"
                 )
             else:
                 human_text = user_text
+            if known:
+                numbered = "\n".join(f"{i}. {line}" for i, line in enumerate(known_lines, start=1))
+                human_text = f"Known facts:\n{numbered}\n\n{'' if recent_history else 'Current statement to extract facts from:' + chr(10)}{human_text}"
 
             res = structured_llm.invoke([sys_msg, HumanMessage(content=human_text)])
             facts = res.facts if isinstance(res, FactExtractionPatch) else (res.get("facts", []) if isinstance(res, dict) else [])
             extracted = []
             for r in facts:
                 dumped = r.model_dump() if hasattr(r, "model_dump") else (r if isinstance(r, dict) else {})
+                if spoken_by_user(str(dumped.get("subject") or ""), user_text):
+                    dumped.update(subject="User", description=None)
+                context_lines = [*(recent_history or []), *known_lines]
+                if context_lines and copied_from_context(
+                    str(dumped.get("subject") or ""), str(dumped.get("obj") or ""), user_text, context_lines
+                ):
+                    logger.info("Ignoring a fact taken from earlier conversation, not from this statement")
+                    continue
                 if dumped.get("subject"):
                     s = str(dumped["subject"]).strip()
                     if s.lower().startswith("the "):
@@ -295,15 +384,15 @@ def extract_facts_from_messages(
                         dumped["subject"] = s[3:].strip()
                 if dumped.get("predicate"):
                     dumped["predicate"] = predicate_registry.normalize(dumped["predicate"])
-                if not dumped.get("quote"):
-                    dumped["quote"] = user_text
+                _read_relations(dumped, user_text, known)
+                dumped["quote"] = _full_quote(dumped["quote"], user_text) if dumped.get("quote") else user_text
                 if not dumped.get("scope") or dumped.get("scope") in ("AUTO", "GLOBAL"):
                     dumped["scope"] = resolve_scope_for_content(str(dumped), agent_id=agent_id, default_scope=user_scope)
                 extracted.append(dumped)
             if extracted:
                 return extracted
         except Exception as exc:
-            logger.debug("Structured LLM extraction failed: %s", exc)
+            logger.warning("Structured LLM extraction failed, falling back: %s", exc)
 
     rel_patterns = [
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:routes(?: traffic)? to)\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "ROUTES_TO", m.group(2).strip(), m.group(0).strip())),
@@ -313,7 +402,8 @@ def extract_facts_from_messages(
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:reports to)\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "REPORTS_TO", m.group(2).strip(), m.group(0).strip())),
         (r"^([A-Za-z0-9_.\s]+?)\s+is (?:the )?lead architect of\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(2).strip(), "LEAD_ARCHITECT", m.group(1).strip(), m.group(0).strip())),
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:now )?leads\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(2).strip(), "LEAD_ARCHITECT", m.group(1).strip(), m.group(0).strip())),
-        (r"^([A-Za-z0-9_.\s]+?)\s+(?:uses|runs on|is running|runs)\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "RUNS", m.group(2).strip(), m.group(0).strip())),
+        (r"^([A-Za-z0-9_.\s]+?)\s+uses?\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "USES", m.group(2).strip(), m.group(0).strip())),
+        (r"^([A-Za-z0-9_.\s]+?)\s+(?:runs on|is running|runs)\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "RUNS", m.group(2).strip(), m.group(0).strip())),
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:complies with|certified for)\s+([A-Za-z0-9_\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "COMPLIES_WITH", m.group(2).strip(), m.group(0).strip())),
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:enforces|has)\s+(?:an?\s+)?(?:latency\s+)?SLA\s+(?:of\s+|under\s+)?([A-Za-z0-9_\s]+?)(?:(?:\s+and\s+|\s*,\s*|\.|$).*|$)", lambda m: (m.group(1).strip(), "HAS_SLA", m.group(2).strip(), m.group(0).strip())),
         (r"^([A-Za-z0-9_.\s]+?)\s+(?:was infected with|infected with)\s+([A-Za-z0-9_.\s]+?)(?:(?:\s+and\s+|\s*,\s*).*|$)", lambda m: (m.group(1).strip(), "INFECTED_WITH", m.group(2).strip(), m.group(0).strip())),
@@ -432,7 +522,6 @@ def extract_state_deltas(
     if not clean_text:
         return []
 
-    lowered = clean_text.lower()
     active_facts = active_entity_state or []
 
     # Map of existing predicates -> active facts for prior knowledge
@@ -481,11 +570,14 @@ def extract_state_deltas(
         user_scope=user_scope,
         target_text=clean_text,
         recent_history=recent_history,
+        known_facts=active_facts,
     )
     mutations = []
     for rf in raw_facts:
+        if _is_change_of_home(rf, existing_by_pred.get("LIVES_IN", [])):
+            rf = {**rf, "predicate": "LIVES_IN", "description": None}
         mutations.append(ProposedMutation(
-            action=DeltaAction.ADD,
+            action=DeltaAction.SUPERSEDE if rf.get("supersedes_fact_id") else DeltaAction.ADD,
             subject=rf.get("subject", agent_id),
             predicate=rf.get("predicate", "FACT"),
             obj=rf.get("obj", "value"),
@@ -493,5 +585,9 @@ def extract_state_deltas(
             description=rf.get("description"),
             quote=rf.get("quote"),
             confidence=rf.get("confidence", 1.0),
+            old_obj=rf.get("old_obj"),
+            supersedes_fact_id=rf.get("supersedes_fact_id"),
+            sensitivity=rf.get("sensitivity") or Sensitivity.NONE,
+            metadata={"old_scope": rf["old_scope"]} if rf.get("old_scope") else {},
         ))
     return mutations

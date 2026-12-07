@@ -3,18 +3,15 @@
 from __future__ import annotations
 
 import pytest
-from datetime import datetime, timezone
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.memory.lifecycle import (
     InvalidStateTransitionError,
-    can_transition,
     transition,
 )
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
+from kryptodb.core.memory.models import MemoryStatus
 from kryptodb.core.memory.memory_service import MemoryService
-from kryptodb.core.ports import Event
-from tests.fakes import FakeEventStore, FakeMemoryStore
+from tests.fakes import FakeMemoryStore
 
 
 def test_lifecycle_state_machine_transitions():

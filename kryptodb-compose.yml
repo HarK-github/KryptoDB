@@ -1,117 +1,71 @@
-# KryptoDB — Production Compose File
-# Usage: docker compose -f kryptodb-compose.yml up -d
+# KryptoDB — complete stack in containers: Neo4j, API daemon and web dashboard.
 #
-# Before first run:
-#   1. Copy .env.example to .env and fill in secrets
-#   2. Create kryptodb-scope-keys.json with your scope key definitions (see README)
+#   cp .env.example .env      # then set KRYPTODB_ADMIN_API_KEY and NEO4J_PASSWORD
+#   docker compose -f kryptodb-compose.yml up -d --build
 #
-# MCP client snippet:
-#   docker run -i --rm --env-file .env \
-#     -e KRYPTODB_API_KEY=syn_live_<key> \
-#     -e KRYPTODB_URL=http://kryptodb:8000 \
-#     --network kryptodb_default \
-#     ghcr.io/prolomaster/kryptodb:latest mcp
+# Dashboard: http://localhost:3000    API: http://localhost:8000/docs
+#
+# MCP server, sharing this stack's graph and API keys:
+#   docker compose -f kryptodb-compose.yml run --rm -T -e KRYPTODB_API_KEY=<agent key> kryptodb mcp
 
 name: kryptodb
 
 services:
-
-  # ── Neo4j ─────────────────────────────────────────────────────────────────
   neo4j:
     image: neo4j:5.21.2-community
     restart: unless-stopped
     environment:
-      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:-changeme}"
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env}"
       NEO4J_server_memory_heap_initial__size: "512m"
       NEO4J_server_memory_heap_max__size: "1G"
     volumes:
       - neo4j_data:/data
-    # Bolt is internal only; expose browser port only for development
-    expose:
-      - "7687"
     healthcheck:
-      test: ["CMD", "cypher-shell", "-u", "neo4j", "-p", "${NEO4J_PASSWORD:-changeme}", "RETURN 1"]
-      interval: 20s
-      timeout: 10s
-      retries: 5
-      start_period: 40s
-
-  # ── Redis ─────────────────────────────────────────────────────────────────
-  redis:
-    image: redis:7.4-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
-    volumes:
-      - redis_data:/data
-    expose:
-      - "6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p \"$${NEO4J_AUTH#neo4j/}\" 'RETURN 1'"]
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 10s
+      retries: 12
+      start_period: 30s
 
-  # ── KryptoDB application ──────────────────────────────────────────────────
   kryptodb:
-    image: ghcr.io/prolomaster/kryptodb:${KRYPTODB_VERSION:-latest}
-    # For local builds: uncomment the lines below and comment out `image:`
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile
+    build: .
+    image: kryptodb
     restart: unless-stopped
     depends_on:
       neo4j:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     environment:
-      KRYPTODB_ENV: "${KRYPTODB_ENV:-production}"
+      KRYPTODB_ADMIN_API_KEY: "${KRYPTODB_ADMIN_API_KEY:?Set KRYPTODB_ADMIN_API_KEY in .env}"
       NEO4J_URI: "bolt://neo4j:7687"
       NEO4J_USER: "neo4j"
-      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-changeme}"
-      REDIS_URL: "redis://redis:6379/0"
-      KRYPTODB_MASTER_KEY: "${KRYPTODB_MASTER_KEY}"
-      # KRYPTODB_ADMIN_API_KEY is NOT passed as an env var in production.
-      # It is mounted as a Docker secret file read by the daemon at startup.
-      # For local development only, you may set KRYPTODB_ADMIN_API_KEY as an env var.
-      KRYPTODB_ADMIN_API_KEY_FILE: "/run/secrets/kryptodb-admin-key.txt"
-      # Customer scope keys are always mounted as a secret file.
-      KRYPTODB_SCOPE_KEYS_FILE: "/run/secrets/kryptodb-scope-keys.json"
-    secrets:
-      - kryptodb-admin-key.txt
-      - kryptodb-scope-keys.json
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD}"
+      LLM_MODEL: "${LLM_MODEL:-deterministic-engine}"
+      KRYPTODB_TIMEZONE: "${KRYPTODB_TIMEZONE:-}"
+      KRYPTODB_MAX_RECENT_TURNS: "${KRYPTODB_MAX_RECENT_TURNS:-5}"
+      KRYPTODB_MAX_RECENT_CHARS: "${KRYPTODB_MAX_RECENT_CHARS:-8000}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      # "localhost" in .env would mean this container, so Ollama has its own variable here
+      OLLAMA_BASE_URL: "${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - kryptodb_data:/data
     ports:
-      - "8000:8000"
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
-      interval: 15s
-      timeout: 5s
-      retries: 4
-      start_period: 20s
+      - "${KRYPTODB_PORT:-8000}:8000"
 
-# ── Volumes ───────────────────────────────────────────────────────────────────
+  ui:
+    build:
+      context: .
+      target: ui
+    image: kryptodb-ui
+    restart: unless-stopped
+    depends_on:
+      kryptodb:
+        condition: service_healthy
+    ports:
+      - "${KRYPTODB_UI_PORT:-3000}:3000"
+
 volumes:
   neo4j_data:
-  redis_data:
   kryptodb_data:
-
-# ── Secrets (Docker secret files) ─────────────────────────────────────────────
-# Create admin key file:
-#   printf 'your-admin-key-value' > kryptodb-admin-key.txt && chmod 600 kryptodb-admin-key.txt
-#
-# After first startup, bootstrap an agent key instead of using curl:
-#   kryptodb bootstrap \
-#     --agent-id Agent-1 --scopes research \
-#     --admin-key-file kryptodb-admin-key.txt \
-#     --out-file agent-key.txt
-#
-# Create scope keys file:
-#   printf '{"research":{"key_id":"research:v1","key":"<base64-32-bytes>"}}' \
-#     > kryptodb-scope-keys.json && chmod 600 kryptodb-scope-keys.json
-secrets:
-  kryptodb-admin-key.txt:
-    file: ./kryptodb-admin-key.txt
-  kryptodb-scope-keys.json:
-    file: ./kryptodb-scope-keys.json

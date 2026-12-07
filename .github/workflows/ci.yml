@@ -14,7 +14,6 @@ jobs:
         env:
           NEO4J_AUTH: neo4j/kryptodb_ci_password
         ports:
-          - 7474:7474
           - 7687:7687
         options: >-
           --health-cmd "cypher-shell -u neo4j -p kryptodb_ci_password 'RETURN 1'"
@@ -34,6 +33,8 @@ jobs:
     env:
       KRYPTODB_ENV: production
       KRYPTODB_ADMIN_API_KEY: ci-admin-secret-key
+      # Makes the live Neo4j and MCP tests fail instead of skip if the database is missing
+      KRYPTODB_REQUIRE_LIVE_TESTS: "1"
       NEO4J_URI: bolt://localhost:7687
       NEO4J_USER: neo4j
       NEO4J_PASSWORD: kryptodb_ci_password
@@ -47,22 +48,46 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install uv and dependencies
+      - name: Install locked dependencies
         run: |
           pip install uv
-          uv pip install --system -e ".[embeddings]" import-linter pytest pytest-asyncio httpx
+          uv sync --frozen
 
       - name: Check hexagonal architecture import contracts
-        run: lint-imports
+        run: uv run --frozen lint-imports
 
-      - name: Run full unit & security gate suites
+      - name: Run the full test suite, including live Neo4j and MCP tests
+        run: uv run --frozen pytest -q -rs
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - name: Build (includes the TypeScript check)
+        run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    env:
+      KRYPTODB_ADMIN_API_KEY: ci-admin-secret-key
+      NEO4J_PASSWORD: kryptodb_ci_password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the whole stack and wait until it is healthy
+        run: docker compose -f kryptodb-compose.yml up -d --build --wait --wait-timeout 300
+      - name: Reach the API through the dashboard
         run: |
-          pytest tests/unit/security/test_p0_security_and_correctness.py \
-                 tests/unit/security/test_step1_unified_access_control.py \
-                 tests/unit/memory/test_step2_step3_semantics.py \
-                 tests/unit/crypto/test_encrypted_phase1.py \
-                 tests/unit/crypto/test_encrypted_phase2.py \
-                 tests/unit/crypto/test_encrypted_phase3.py
-
-      - name: Run live Neo4j E2E & full test suite
-        run: pytest -q
+          curl -fsS http://localhost:3000/playground -o /dev/null
+          curl -fsS http://localhost:3000/health
+      - if: failure()
+        run: docker compose -f kryptodb-compose.yml logs

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
 
 from kryptodb.core.context import RequestContext, create_system_context
 from kryptodb.core.memory.conflicts import ConflictAction, ConflictEngine
-from kryptodb.core.memory.entity_resolution import EntityResolver, normalize_entity_name
+from kryptodb.core.memory.entity_names import normalize_entity_name, same_by_rule
+from kryptodb.core.memory.entity_resolution import EntityResolver, NameQuestion
 from kryptodb.core.memory.entity_summarizer import EntitySummarizer
-from kryptodb.core.memory.lifecycle import transition
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus, MemoryType
-from kryptodb.core.memory.predicates import Cardinality, predicate_registry
-from kryptodb.core.memory.write_policy import validate_proposal
+from kryptodb.core.memory.models import MemoryRecord, MemoryStatus, idempotency_key
+from kryptodb.core.memory.predicates import ALSO_KNOWN_AS, Cardinality, predicate_registry
+from kryptodb.core.memory.sensitive import Sensitivity, contains_credential
+from kryptodb.core.memory.write_policy import ApprovalRequiredError, WritePolicyViolation, validate_proposal
 from kryptodb.core.ports import EventStore, MemoryStore
 # Neo4j adapter is lazy-loaded inside MemoryService.__init__ to keep core/ decoupled from infrastructure.
 
@@ -86,33 +87,6 @@ class MemoryService:
             f"Scope 'default' is not authorized; choose one of: {', '.join(sorted(scopes))}"
         )
 
-    def _resolve_canonical_entity(self, name: str, context: RequestContext) -> str:
-        """Resolve an entity mention via exact match or optional AliasArbiter."""
-        cleaned = name.strip()
-        if self.entity_resolver is None or self.store is None or not cleaned:
-            return cleaned
-        try:
-            res = self.entity_resolver.resolve(cleaned, context, self.store)
-            if res.is_exact_merge and res.matched_entity is not None:
-                return res.matched_entity.name
-            if res.possible_candidates and self.entity_resolver.arbiter is not None:
-                from kryptodb.core.memory.entity_resolution import AliasCandidateContext
-                candidates = [AliasCandidateContext(name=cleaned)] + [
-                    AliasCandidateContext(
-                        name=ent.name,
-                        entity_type=ent.metadata.get("type") or ent.metadata.get("kind"),
-                    )
-                    for ent, _ in res.possible_candidates
-                ]
-                arb_res = self.entity_resolver.arbitrate_aliases(candidates)
-                norm_target = normalize_entity_name(cleaned)
-                for cluster in arb_res.clusters:
-                    if any(normalize_entity_name(a) == norm_target for a in cluster.aliases):
-                        return cluster.canonical_name
-        except Exception as exc:
-            logger.debug("Entity resolution skipped for '%s': %s", cleaned, exc)
-        return cleaned
-
     def _maybe_update_hub_summary(self, subject: str, scope: str, context: RequestContext, event_type: str) -> None:
         """Trigger event-driven EntitySummarizer when wired (never fails the primary write)."""
         if self.entity_summarizer is None or self.store is None:
@@ -143,11 +117,23 @@ class MemoryService:
         quote_substring: Optional[str] = None,
         session_id: Optional[str] = None,
         bypass_conflict_check: bool = False,
+        conversation: Optional[str] = None,
+        replaces: Optional[str] = None,
+        approved: bool = False,
+        sensitivity: Any = None,
     ) -> MemoryRecord:
-        """Core Verb: Propose a fact with validation, quotation check, and conflict supersession."""
+        """Core Verb: Propose a fact with validation, quotation check, and conflict supersession.
+
+        conversation: what was said around the fact. Used to tell who or what its names mean, never stored.
+        replaces: id of a fact about the same subject that this one makes untrue.
+        approved: a person agreed to storing this fact, which health and identity facts need.
+
+        If a name could mean a known entity and only the user can tell, the fact is stored under the
+        name as given and the result's metadata has a "name_question".
+        """
         self._require_store()
         # 1. Enforce write policy and quotation substring check
-        validate_proposal(
+        found = validate_proposal(
             subject=subject,
             predicate=predicate,
             obj=obj,
@@ -157,23 +143,126 @@ class MemoryService:
             quote_substring=quote_substring,
             event_store=self.event_store,
             session_id=session_id or context.session_id,
+            description=description,
+            sensitivity=sensitivity,
         )
-
-        if self.entity_resolver is not None:
-            subject = self._resolve_canonical_entity(subject, context)
-            obj = self._resolve_canonical_entity(obj, context)
+        if found != Sensitivity.NONE and not approved:
+            raise ApprovalRequiredError(
+                f"This is a {found.value} fact. Ask the person it is about, then send it again as approved."
+            )
 
         norm_pred = predicate_registry.normalize(predicate)
+        effective_scope = self._resolve_write_scope(scope, context)
+        chat_id = session_id  # context.session_id can outlive a chat
+        replaced = self._replaced_fact(replaces, effective_scope, context)
+
+        written = {"subject_written": subject.strip(), "object_written": obj.strip()}
+        is_default_description = description in (None, f"{subject} {predicate} {obj}", f"{subject} {norm_pred} {obj}")
+        question: Optional[NameQuestion] = None
+        if self.entity_resolver is not None:
+            if norm_pred == ALSO_KNOWN_AS:
+                subject, obj = self.entity_resolver.confirm_same(subject, obj, context, effective_scope, chat_id)
+                written = {"subject_written": subject, "object_written": obj}
+            else:
+                subject, obj, question = self._resolve_names(
+                    subject, norm_pred, obj, context, effective_scope, conversation or description, chat_id
+                )
+        if is_default_description:
+            description = None  # rebuilt below from the names the fact is stored under
+
+        result = self._store_fact(
+            subject, norm_pred, obj, context, confidence, description, effective_scope, bypass_conflict_check,
+            metadata={
+                "source_event_id": source_event_id,
+                "quote_substring": quote_substring,
+                "session_id": chat_id,
+                **written,
+            },
+        )
+        # Saved first: if this fails, both facts are there and nothing is lost
+        if (
+            replaced and replaced.id != result.id and result.status == MemoryStatus.ACTIVE
+            and normalize_entity_name(replaced.subject) == normalize_entity_name(result.subject)
+        ):
+            self.store.supersede(replaced.id, result.id, context)
+        if question:
+            result = result.model_copy(update={"metadata": {**result.metadata, "name_question": question.as_dict()}})
+        return result
+
+    def _replaced_fact(self, fact_id: Optional[str], scope: str, context: RequestContext) -> Optional[MemoryRecord]:
+        if not fact_id:
+            return None
+        fact = self.store.get_fact(fact_id, context)
+        return fact if fact and fact.scope == scope else None
+
+    def _resolve_names(
+        self,
+        subject: str,
+        predicate: str,
+        obj: str,
+        context: RequestContext,
+        scope: str,
+        conversation: Optional[str],
+        chat_id: Optional[str],
+    ) -> Tuple[str, str, Optional[NameQuestion]]:
+        fact = f"{subject} {predicate.replace('_', ' ').lower()} {obj}"
+        about = self.entity_resolver.resolve(subject, context, scope, fact, conversation, chat_id)
+        if predicate == "STORED_FACT":  # the object is a note, not a name
+            return about.entity, obj, about.question
+        value = self.entity_resolver.resolve(obj, context, scope, fact, conversation, chat_id)
+        if same_by_rule(about.entity, value.entity):
+            if same_by_rule(about.entity, obj):
+                raise WritePolicyViolation(f"'{subject}' and '{obj}' are names for the same entity.")
+            return about.entity, obj.strip(), about.question
+        return about.entity, value.entity, about.question or value.question
+
+    def answer_name_question(
+        self,
+        name: str,
+        options: List[str],
+        same_as: Optional[str],
+        context: RequestContext,
+        scope: str = "default",
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Applies the user's answer to a "name_question": `name` is `same_as`, or none of the options."""
+        self._require_store()
+        if self.entity_resolver is None:
+            raise ValueError("This storage mode does not compare names.")
+        scope = self._resolve_write_scope(scope, context)
+        chat_id = session_id  # context.session_id can outlive a chat
+        if same_as is None:
+            moved = sum(self.entity_resolver.confirm_different(name, other, context, scope) for other in options)
+            return {"name": name, "same_as": None, "different_from": options, "facts_separated": moved}
+        entity, alias = self.entity_resolver.confirm_same(
+            name, same_as, context, scope, chat_id, only_this_chat=len(options) > 1 and chat_id is not None
+        )
+        fact = self._store_fact(
+            entity, ALSO_KNOWN_AS, alias, context, 1.0, None, scope, False,
+            metadata={"session_id": chat_id, "subject_written": entity, "object_written": alias},
+        )
+        return {"name": alias, "same_as": entity, "fact_id": fact.id}
+
+    def _store_fact(
+        self,
+        subject: str,
+        norm_pred: str,
+        obj: str,
+        context: RequestContext,
+        confidence: float,
+        description: Optional[str],
+        effective_scope: str,
+        bypass_conflict_check: bool,
+        metadata: Dict[str, Any],
+    ) -> MemoryRecord:
+        """Writes a validated fact whose names are resolved, handling duplicates and older values."""
         version = 1
         previous_version_id = None
         status = MemoryStatus.ACTIVE
-
-        effective_scope = self._resolve_write_scope(scope, context)
-
-        import hashlib
-        idempotency_key = hashlib.sha256(
-            f"{context.tenant_id.lower()}:{effective_scope.lower()}:{subject.strip().lower()}:{norm_pred}:{obj.strip().lower()}".encode("utf-8")
-        ).hexdigest()
+        metadata = {
+            **metadata,
+            "idempotency_key": idempotency_key(context.tenant_id, effective_scope, subject, norm_pred, obj),
+        }
 
         # Single-transaction atomic first-write / supersede guard for Cardinality.ONE
         if (
@@ -195,17 +284,12 @@ class MemoryService:
                 confidence=confidence,
                 valid_from=context.now,
                 source_agent_id=context.agent_id,
-                metadata={
-                    "source_event_id": source_event_id,
-                    "quote_substring": quote_substring,
-                    "session_id": session_id or context.session_id,
-                    "idempotency_key": idempotency_key,
-                },
+                metadata=metadata,
             )
             res = self.store.propose_atomic(
-                subject_norm=subject.strip().lower(),
+                subject_norm=normalize_entity_name(subject),
                 predicate=norm_pred,
-                object_norm=obj.strip().lower(),
+                object_norm=normalize_entity_name(obj),
                 new_fact=atomic_record,
                 context=context,
             )
@@ -259,12 +343,7 @@ class MemoryService:
             confidence=confidence,
             valid_from=context.now,
             source_agent_id=context.agent_id,
-            metadata={
-                "source_event_id": source_event_id,
-                "quote_substring": quote_substring,
-                "session_id": session_id or context.session_id,
-                "idempotency_key": idempotency_key,
-            },
+            metadata=metadata,
         )
 
         if previous_version_id:
@@ -343,7 +422,16 @@ class MemoryService:
         old_fact = self._require_store().get_fact(id, context)
         if not old_fact:
             raise ValueError(f"Memory with id '{id}' not found or inaccessible.")
+        if contains_credential(new_value):
+            raise WritePolicyViolation("Passwords, keys and card numbers are never stored in memory.")
+        if old_fact.predicate == ALSO_KNOWN_AS:
+            raise ValueError("Forget this name and add the right one instead.")
 
+        written = new_value.strip()
+        if self.entity_resolver is not None:
+            new_value = self._resolve_names(
+                old_fact.subject, old_fact.predicate, new_value, context, old_fact.scope, None, None
+            )[1]
         new_fact_id = f"fact-{uuid.uuid4().hex[:12]}"
         new_record = old_fact.model_copy(
             update={
@@ -355,6 +443,7 @@ class MemoryService:
                 "status": MemoryStatus.ACTIVE,
                 "valid_from": context.now,
                 "valid_until": None,
+                "metadata": {**old_fact.metadata, "object_written": written},
             }
         )
         if hasattr(self.store, "atomic_supersede"):
@@ -364,17 +453,17 @@ class MemoryService:
 
     def forget_memory(self, id: str, context: RequestContext) -> bool:
         """User control: permanently revoke a single memory. False if it was not found."""
-        return bool(self._require_store().revoke(id, context))
+        store = self._require_store()
+        fact = store.get_fact(id, context) if self.entity_resolver is not None else None
+        revoked = bool(store.revoke(id, context))
+        if revoked and fact and fact.predicate == ALSO_KNOWN_AS:
+            self.entity_resolver.confirm_different(fact.object, fact.subject, context, fact.scope)
+        return revoked
 
     def forget_user(self, user_id: str, context: RequestContext) -> int:
         """User control (GDPR/privacy): permanently revoke all memories and events for a user."""
         return self._require_store().revoke_by_user(user_id, context)
 
-
-    def supersede_fact(self, old_fact_id: str, tenant_id: str = "default") -> None:
-        """Compatibility helper for superseding facts."""
-        ctx = create_system_context(tenant_id=tenant_id)
-        self.store.supersede(old_fact_id, f"superseded-by-{uuid.uuid4().hex[:8]}", ctx)
 
     def revoke_fact(self, fact_id: str, tenant_id: str = "default", context: Optional[RequestContext] = None) -> bool:
         """Revokes a fact respecting the caller's RequestContext scopes (or system context when omitted)."""

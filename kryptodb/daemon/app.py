@@ -7,7 +7,6 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import fields
 from datetime import datetime, timezone
-from typing import Any, Dict
 
 from dotenv import load_dotenv
 
@@ -110,7 +109,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="KryptoDB",
         description=desc,
-        version="0.2.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -119,7 +118,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=allowed_origins,
         allow_credentials=bool(allowed_origins),
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type", "X-Tenant-ID", "X-Session-ID", "X-User-ID", "X-Trace-ID"],
     )
 
@@ -201,7 +200,7 @@ def create_app() -> FastAPI:
 
     @app.post("/memory", tags=["Legacy Compatibility"])
     @app.post("/memory/remember", tags=["Legacy Compatibility"])
-    async def legacy_memory_write(
+    def legacy_memory_write(
         req: dict,
         context: RequestContext = Depends(require_context),
     ):
@@ -254,32 +253,6 @@ def create_app() -> FastAPI:
         except Exception as exc:
             logger.warning("legacy_memory_write error: %s", exc)
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
-
-    # Optional: serve built Next.js frontend if ui-server directory exists
-    from pathlib import Path
-    from fastapi.responses import FileResponse
-    from fastapi.staticfiles import StaticFiles
-
-    ui_server_dir = Path(__file__).resolve().parent.parent.parent / "ui-server"
-    if ui_server_dir.is_dir():
-        static_dir = ui_server_dir / ".next" / "static"
-        if static_dir.is_dir():
-            app.mount("/_next/static", StaticFiles(directory=str(static_dir)), name="next-static")
-        public_dir = ui_server_dir / "public"
-        if public_dir.is_dir():
-            app.mount("/public", StaticFiles(directory=str(public_dir)), name="public")
-
-        @app.get("/{full_path:path}", include_in_schema=False)
-        async def serve_frontend(full_path: str):
-            index = ui_server_dir / "server" / "app" / "index.html"
-            if not index.exists():
-                index = ui_server_dir / "server" / "pages" / "index.html"
-            if index.exists():
-                return FileResponse(str(index))
-            fallback = ui_server_dir / "public" / "index.html"
-            if fallback.exists():
-                return FileResponse(str(fallback))
-            return {"status": "ui-server running"}
 
     return app
 

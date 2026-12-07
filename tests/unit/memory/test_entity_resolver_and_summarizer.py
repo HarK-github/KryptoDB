@@ -1,58 +1,12 @@
-"""Phase 4 Gate Tests: Block-then-LLM AliasArbiter & Event-Driven Hub EntitySummarizer."""
+"""Event-Driven Hub EntitySummarizer."""
 
 from __future__ import annotations
 
 import json
 
-from kryptodb.core.memory.entity_resolution import (
-    AliasCandidateContext,
-    AliasCluster,
-    AliasClusterResult,
-    EntityResolver,
-)
 from kryptodb.core.memory.entity_summarizer import EntityProfile, EntitySummarizer
 from kryptodb.infrastructure.crypto.envelope import EnvelopeCipher
 from kryptodb.infrastructure.crypto.keyring import LocalKeyFileProvider
-
-
-def test_alias_arbiter_merges_confirmed_preserves_omitted_and_separates_conflicts() -> None:
-    """T4.3 (1): Confirmed aliases merge; omitted candidates fall back to singletons; conflicting contexts stay separate."""
-    resolver = EntityResolver()
-    candidates = [
-        AliasCandidateContext(name="Edwin Aldrin", entity_type="PERSON", summary="Apollo 11 lunar module pilot"),
-        AliasCandidateContext(name="Buzz Aldrin", entity_type="PERSON", summary="Apollo 11 astronaut"),
-        AliasCandidateContext(name="Michael Collins", entity_type="PERSON", summary="Apollo 11 command module pilot"),
-        AliasCandidateContext(name="Neil Armstrong", entity_type="PERSON", summary="Armstrong — astronaut"),
-        AliasCandidateContext(name="Louis Armstrong", entity_type="PERSON", summary="Armstrong — jazz trumpeter"),
-    ]
-
-    def mock_arbiter(entity_type, cands):
-        # Confirms Edwin/Buzz merge, intentionally omits Michael Collins (to test singleton fallback),
-        # and proposes a low-confidence merge of the two Armstrongs (must be blocked by safety invariant #2).
-        return AliasClusterResult(
-            clusters=[
-                AliasCluster(
-                    canonical_name="Buzz Aldrin",
-                    aliases=["Edwin Aldrin", "Buzz Aldrin"],
-                    entity_type="PERSON",
-                    confidence=0.96,
-                ),
-                AliasCluster(
-                    canonical_name="Neil Armstrong",
-                    aliases=["Neil Armstrong", "Louis Armstrong"],
-                    entity_type="PERSON",
-                    confidence=0.65,  # below 0.90 threshold -> must split into singletons
-                ),
-            ]
-        )
-
-    res = resolver.arbitrate_aliases(candidates, entity_type="PERSON", arbiter=mock_arbiter)
-    cluster_sets = [set(c.aliases) for c in res.clusters]
-
-    assert {"Edwin Aldrin", "Buzz Aldrin"} in cluster_sets
-    assert {"Michael Collins"} in cluster_sets  # omitted candidate preserved as singleton
-    assert {"Neil Armstrong"} in cluster_sets
-    assert {"Louis Armstrong"} in cluster_sets
 
 
 def test_hub_summarizer_min_degree_and_encrypted_sealing(tmp_path) -> None:

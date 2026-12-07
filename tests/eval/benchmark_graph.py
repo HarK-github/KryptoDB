@@ -3,8 +3,6 @@ Synthetic nested benchmark graph seeder (Section 1 of TESTING.md).
 Builds a 6-level hierarchy crossed with a 4-hop lineage chain,
 temporal supersession chain, and arbitrated conflict pair across 4 partitions.
 """
-from datetime import datetime, timezone
-import json
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 from kryptodb.daemon import keyring
 

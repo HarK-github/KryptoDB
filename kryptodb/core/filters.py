@@ -21,8 +21,14 @@ class FilterBuilder:
         context: RequestContext,
         alias: str = "r",
         system_mode: bool = False,
+        all_tenants: bool = False,
     ) -> Tuple[str, Dict[str, Any]]:
-        """Construct parameterized Cypher WHERE clause and parameters from RequestContext."""
+        """Construct parameterized Cypher WHERE clause and parameters from RequestContext.
+
+        all_tenants drops the tenant condition and is refused for anyone but admins.
+        """
+        if all_tenants and context.role != "admin":
+            raise PermissionError("Only admins may read across tenants")
         now_val = context.now.isoformat()
         
         # If not in system mode and active_scopes is empty, match NOTHING
@@ -42,6 +48,9 @@ class FilterBuilder:
             f"{alias}.valid_from <= $now",
             f"({alias}.valid_until IS NULL OR {alias}.valid_until > $now)",
         ]
+
+        if all_tenants:
+            clauses.pop(0)
 
         params: Dict[str, Any] = {
             "tenant_id": context.tenant_id,

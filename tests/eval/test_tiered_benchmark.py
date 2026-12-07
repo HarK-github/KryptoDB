@@ -5,10 +5,9 @@ and validates latency budgets and retrieval correctness.
 """
 import time
 import pytest
-from kryptodb.storage.neo4j_client import neo4j_client
-from kryptodb.storage.redis_client import redis_client
-from tests.eval.benchmark_queries import BENCHMARK_TIERS, BenchmarkTier
-from tests.eval.benchmark_graph import seed_benchmark_graph, setup_eval_keyring
+from kryptodb.infrastructure.neo4j.client import neo4j_client
+from tests.eval.benchmark_queries import BENCHMARK_TIERS
+from tests.eval.benchmark_graph import seed_benchmark_graph
 
 
 def is_live_stack_available() -> bool:

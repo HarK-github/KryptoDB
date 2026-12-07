@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import json
 import logging
-import unicodedata
 import uuid
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from kryptodb.core.context import RequestContext
+from kryptodb.core.embeddings.embedder import default_embedder
 from kryptodb.core.filters import FilterBuilder
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus, MemoryType
+from kryptodb.core.memory.entity_names import normalize_entity_name
+from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
 from kryptodb.core.ports import (
-    CandidateItem,
     Embedder,
-    EntityRecord,
     EpisodeSummary,
     Event,
     EventStore,
@@ -24,16 +22,13 @@ from kryptodb.core.ports import (
     PathStep,
     ScoredItem,
 )
-from kryptodb.infrastructure.embeddings import embedding_service
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 from kryptodb.infrastructure.neo4j.queries import (
     APPEND_EVENT_QUERY,
     ATOMIC_SUPERSEDE_QUERY,
     ATOMIC_WRITE_CARDINALITY_ONE_QUERY,
-    ADD_ENTITY_QUERY,
     FIND_ACTIVE_BY_SUBJECT_PREDICATE_QUERY,
     FIND_BY_IDEMPOTENCY_KEY_QUERY,
-    FIND_ENTITY_QUERY,
     GET_FACT_QUERY,
     LIST_EVENTS_BY_SESSION_QUERY,
     LIST_FACTS_QUERY,
@@ -43,9 +38,6 @@ from kryptodb.infrastructure.neo4j.queries import (
     PURGE_USER_EVENTS_QUERY,
     REVOKE_BY_USER_QUERY,
     REVOKE_FACT_QUERY,
-    SEARCH_ENTITIES_PREFIX_QUERY,
-    SEARCH_ENTITY_FULLTEXT_QUERY,
-    SEARCH_ENTITY_VECTOR_QUERY,
     SEARCH_FACT_FULLTEXT_QUERY,
     SEARCH_FACT_VECTOR_QUERY,
     STORE_EPISODE_SUMMARY_QUERY,
@@ -65,8 +57,13 @@ class SupersessionConflictError(RuntimeError):
     """Raised when an atomic supersession target is missing or already superseded."""
 
 
-def _norm_entity_name(value: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", str(value or "")).strip().split()).casefold()
+def _written_names(fact: MemoryRecord) -> Dict[str, Optional[str]]:
+    """The names used in the message, which may differ from the entities they were found to mean."""
+    return {
+        "subject_written": fact.metadata.get("subject_written") or fact.subject.strip(),
+        "object_written": fact.metadata.get("object_written") or fact.object.strip(),
+        "session_id": fact.metadata.get("session_id"),
+    }
 
 
 class Neo4jMemoryStore(MemoryStore, EventStore):
@@ -74,7 +71,15 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
 
     def __init__(self, client: Any = None, embedder: Optional[Embedder] = None):
         self.client = client or neo4j_client
-        self.embedder = embedder or embedding_service
+        self.embedder = embedder or default_embedder
+
+    def _embed(self, text: str) -> Tuple[Optional[List[float]], bool]:
+        """Returns (vector, pending). A fact is saved even if it cannot be embedded; scripts/reembed.py fills it in."""
+        try:
+            return self.embedder.embed(text), False
+        except Exception as exc:
+            logger.error("Could not embed a fact, saving it without a vector: %s", exc)
+            return None, True
 
     def _execute(self, query: str, *, raise_on_error: bool = False, **params) -> List[Dict[str, Any]]:
         if not self.client or not getattr(self.client, "driver", None):
@@ -98,18 +103,18 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
         desc = fact.description or f"{fact.subject} {fact.predicate} {fact.object}"
 
         # Vector embedding generation
-        s_emb, s_pending = self.embedder.embed_with_resilience(fact.subject) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(fact.subject), False)
-        o_emb, o_pending = self.embedder.embed_with_resilience(fact.object) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(fact.object), False)
-        r_emb, r_pending = self.embedder.embed_with_resilience(desc) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(desc), False)
+        s_emb, s_pending = self._embed(fact.subject)
+        o_emb, o_pending = self._embed(fact.object)
+        r_emb, r_pending = self._embed(desc)
 
         params = {
             "s_name": fact.subject.strip(),
-            "s_norm_name": _norm_entity_name(fact.subject),
+            "s_norm_name": normalize_entity_name(fact.subject),
             "s_id": f"ent-{uuid.uuid4().hex[:12]}",
             "s_emb": s_emb,
             "s_pending": s_pending,
             "o_name": fact.object.strip(),
-            "o_norm_name": _norm_entity_name(fact.object),
+            "o_norm_name": normalize_entity_name(fact.object),
             "o_id": f"ent-{uuid.uuid4().hex[:12]}",
             "o_emb": o_emb,
             "o_pending": o_pending,
@@ -128,24 +133,30 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
             "valid_from": fact.valid_from.isoformat() if fact.valid_from else now,
             "valid_until": fact.valid_until.isoformat() if fact.valid_until else None,
             "source_agent_id": fact.source_agent_id,
+            **_written_names(fact),
             "dataset_id": fact.metadata.get("dataset_id"),
             "now": now,
         }
 
-        idem_key = params.get("idempotency_key")
-        if idem_key:
-            existing_rows = self._execute(
-                FIND_BY_IDEMPOTENCY_KEY_QUERY,
-                raise_on_error=True,
-                idempotency_key=idem_key,
-                tenant_id=fact.tenant_id,
-            )
-            if existing_rows:
-                row = existing_rows[0]
-                r_props = dict(row.get("r", {})) if hasattr(row.get("r", {}), "items") else {}
-                return self._record_to_memory(r_props, row.get("subject", fact.subject), row.get("object", fact.object))
-        self._execute(WRITE_FACT_QUERY, raise_on_error=True, **params)
+        existing = self._find_by_key(params["idempotency_key"], fact)
+        if existing:
+            return existing
+        try:
+            self._execute(WRITE_FACT_QUERY, raise_on_error=True, **params)
+        except StorageExecutionError:
+            existing = self._find_by_key(params["idempotency_key"], fact)  # written by someone else meanwhile
+            if not existing:
+                raise
+            return existing
         return fact
+
+    def _find_by_key(self, key: Optional[str], fact: MemoryRecord) -> Optional[MemoryRecord]:
+        if not key:
+            return None
+        rows = self._execute(
+            FIND_BY_IDEMPOTENCY_KEY_QUERY, raise_on_error=True, idempotency_key=key, tenant_id=fact.tenant_id
+        )
+        return self._record_to_memory(dict(rows[0]["r"]), rows[0]["subject"], rows[0]["object"]) if rows else None
 
     def get_fact(self, id: str, context: RequestContext) -> Optional[MemoryRecord]:
         filter_clause, params = FilterBuilder.build(context, alias="r")
@@ -170,7 +181,7 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
     ) -> List[MemoryRecord]:
         filter_clause, params = FilterBuilder.build(context, alias="r")
         query = FIND_ACTIVE_BY_SUBJECT_PREDICATE_QUERY.replace("{filter_clause}", filter_clause)
-        records = self._execute(query, subject=subject, norm_subject=_norm_entity_name(subject), predicate=predicate.upper(), **params)
+        records = self._execute(query, subject=subject, norm_subject=normalize_entity_name(subject), predicate=predicate.upper(), **params)
 
         results = []
         for row in records:
@@ -181,25 +192,25 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
 
     def supersede(self, old_id: str, new_id: str, context: RequestContext) -> None:
         now = context.now.isoformat()
-        self._execute(SUPERSEDE_FACT_QUERY, old_id=old_id, new_id=new_id, tenant_id=context.tenant_id, now=now)
+        self._execute(SUPERSEDE_FACT_QUERY, raise_on_error=True, old_id=old_id, new_id=new_id, tenant_id=context.tenant_id, now=now)
 
     def atomic_supersede(self, old_id: str, new_fact: MemoryRecord, context: RequestContext) -> MemoryRecord:
         now = context.now.isoformat()
         desc = new_fact.description or f"{new_fact.subject} {new_fact.predicate} {new_fact.object}"
 
-        s_emb, s_pending = self.embedder.embed_with_resilience(new_fact.subject) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(new_fact.subject), False)
-        o_emb, o_pending = self.embedder.embed_with_resilience(new_fact.object) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(new_fact.object), False)
-        r_emb, r_pending = self.embedder.embed_with_resilience(desc) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(desc), False)
+        s_emb, s_pending = self._embed(new_fact.subject)
+        o_emb, o_pending = self._embed(new_fact.object)
+        r_emb, r_pending = self._embed(desc)
 
         params = {
             "old_id": old_id,
             "s_name": new_fact.subject.strip(),
-            "s_norm_name": _norm_entity_name(new_fact.subject),
+            "s_norm_name": normalize_entity_name(new_fact.subject),
             "s_id": f"ent-{uuid.uuid4().hex[:12]}",
             "s_emb": s_emb,
             "s_pending": s_pending,
             "o_name": new_fact.object.strip(),
-            "o_norm_name": _norm_entity_name(new_fact.object),
+            "o_norm_name": normalize_entity_name(new_fact.object),
             "o_id": f"ent-{uuid.uuid4().hex[:12]}",
             "o_emb": o_emb,
             "o_pending": o_pending,
@@ -218,6 +229,7 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
             "valid_from": new_fact.valid_from.isoformat() if new_fact.valid_from else now,
             "valid_until": new_fact.valid_until.isoformat() if new_fact.valid_until else None,
             "source_agent_id": new_fact.source_agent_id,
+            **_written_names(new_fact),
             "dataset_id": new_fact.metadata.get("dataset_id"),
             "now": now,
         }
@@ -305,7 +317,7 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
         query = LIST_INCIDENT_FACTS_QUERY.replace("{filter_clause}", filter_clause)
         rows = self._execute(
             query,
-            norm_subject=_norm_entity_name(subject),
+            norm_subject=normalize_entity_name(subject),
             limit=limit,
             **params,
         )
@@ -340,66 +352,6 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
             tenant_id=context.tenant_id,
             profile_json=json.dumps(profile if profile is not None else profile_payload, sort_keys=True),
             now=context.now.isoformat(),
-        )
-
-    def find_entity(self, name: str, context: RequestContext) -> Optional[EntityRecord]:
-        records = self._execute(FIND_ENTITY_QUERY, name=name, tenant_id=context.tenant_id)
-        if not records:
-            return None
-        row = records[0]
-        return EntityRecord(
-            id=row.get("id", ""),
-            name=row.get("name", ""),
-            tenant_id=row.get("tenant_id", context.tenant_id),
-            created_at=context.now,
-            embedding=row.get("embedding"),
-        )
-
-    def search_entities(
-        self, query: str, context: RequestContext, limit: int = 20
-    ) -> List[EntityRecord]:
-        clean_q = query.strip()
-        prefix = clean_q[:3] if len(clean_q) >= 3 else clean_q
-        try:
-            records = self._execute(
-                SEARCH_ENTITIES_PREFIX_QUERY,
-                prefix=prefix,
-                tenant_id=context.tenant_id,
-                limit=limit,
-            )
-        except Exception as exc:
-            logger.debug("search_entities failed: %s", exc)
-            records = []
-        return [
-            EntityRecord(
-                id=r.get("id", ""),
-                name=r.get("name", ""),
-                tenant_id=r.get("tenant_id", context.tenant_id),
-                created_at=context.now,
-                embedding=r.get("embedding"),
-            )
-            for r in records
-        ]
-
-    def add_entity(
-        self, id: str, name: str, context: RequestContext, metadata: Optional[Dict[str, Any]] = None
-    ) -> EntityRecord:
-        emb = self.embedder.embed(name) if self.embedder else None
-        self._execute(
-            ADD_ENTITY_QUERY,
-            id=id,
-            name=name,
-            tenant_id=context.tenant_id,
-            embedding=emb,
-            now=context.now.isoformat(),
-        )
-        return EntityRecord(
-            id=id,
-            name=name,
-            tenant_id=context.tenant_id,
-            created_at=context.now,
-            embedding=emb,
-            metadata=metadata or {},
         )
 
     def revoke_by_user(self, user_id: str, context: RequestContext) -> int:
@@ -446,9 +398,9 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
         now = context.now.isoformat()
         desc = new_fact.description or f"{new_fact.subject} {new_fact.predicate} {new_fact.object}"
 
-        s_emb, s_pending = self.embedder.embed_with_resilience(new_fact.subject) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(new_fact.subject), False)
-        o_emb, o_pending = self.embedder.embed_with_resilience(new_fact.object) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(new_fact.object), False)
-        r_emb, r_pending = self.embedder.embed_with_resilience(desc) if hasattr(self.embedder, "embed_with_resilience") else (self.embedder.embed(desc), False)
+        s_emb, s_pending = self._embed(new_fact.subject)
+        o_emb, o_pending = self._embed(new_fact.object)
+        r_emb, r_pending = self._embed(desc)
 
         params = {
             "s_name": new_fact.subject.strip(),
@@ -475,6 +427,7 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
             "valid_from": new_fact.valid_from.isoformat() if new_fact.valid_from else now,
             "valid_until": new_fact.valid_until.isoformat() if new_fact.valid_until else None,
             "source_agent_id": new_fact.source_agent_id,
+            **_written_names(new_fact),
             "dataset_id": new_fact.metadata.get("dataset_id"),
             "now": now,
             "is_explicit_mutation": bool(is_explicit_mutation),
@@ -631,4 +584,5 @@ class Neo4jMemoryStore(MemoryStore, EventStore):
             confidence=float(props.get("confidence", 1.0)),
             trust_weight=float(props.get("trust_weight", 1.0)),
             source_agent_id=props.get("source_agent_id", "agent-1"),
+            metadata={k: props[k] for k in ("subject_written", "object_written") if props.get(k)},
         )

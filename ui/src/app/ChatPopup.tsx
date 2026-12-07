@@ -1,41 +1,9 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Bot, Check, ChevronDown, GripHorizontal, RefreshCw, RotateCcw, Send, Shield, SlidersHorizontal, X, Zap } from 'lucide-react';
 import {
-    Activity, ArrowDownToLine, ArrowUpRight, Bot, Check, ChevronDown, ChevronRight,
-    CircleHelp, Clipboard, Command, Database, Download, FileCode2, Filter, Gauge,
-    GitBranch, GripHorizontal, KeyRound, LayoutDashboard, Lock, LogOut, Maximize2, Menu,
-    Move, Network, PanelRight, Play, Plus, RefreshCw, RotateCcw, Search, Send, Settings2,
-    Shield, SlidersHorizontal, Terminal, Timer, Trash2, Unlock, X, Zap
-} from 'lucide-react';
-
-const API_BASE = process.env.NEXT_PUBLIC_KRYPTODB_URL || (typeof window !== 'undefined' ? `http://${window.location.hostname}:8000` : 'http://127.0.0.1:8000')
-
-function apiFetch(path: string, init: RequestInit = {}) {
-    const apiKey = typeof window !== 'undefined' ? (window.localStorage.getItem('kryptodb_api_key') || '') : ''
-    const headers = new Headers(init.headers)
-    if (apiKey) headers.set('Authorization', `Bearer ${apiKey}`)
-    return fetch(`${API_BASE}${path}`, { ...init, headers })
-}
-
-type BackendAgent = {
-    id: string
-    allowed_scopes: string[]
-    trust_prior?: number
-    initials: string
-}
-
-function normalizeAgents(data: unknown): BackendAgent[] {
-    const records = Array.isArray(data) ? data : Object.values((data || {}) as Record<string, any>)
-    const seen = new Set<string>()
-    return records
-        .filter((agent: any) => agent && typeof agent.id === 'string' && agent.id.trim())
-        .map((agent: any) => ({
-            ...agent,
-            id: agent.id.trim(),
-            allowed_scopes: Array.isArray(agent.allowed_scopes) ? agent.allowed_scopes.filter(Boolean) : [],
-            initials: agent.id.trim().slice(0, 2).toUpperCase(),
-        }))
-        .filter((agent: BackendAgent) => !seen.has(agent.id) && seen.add(agent.id))
-}
+    ACTIVE_AGENT_CHANGED, API_KEY_CHANGED, apiFetch, chatSocketUrl, errorDetail, getActiveAgent, getApiKey,
+    normalizeAgents, postJson, setActiveAgent, type BackendAgent, type Selection,
+} from '@/lib/api'
 
 function ScopeChip({ name }: { name: string }) { return <span className={`scope-chip scope-${name.toLowerCase().replace(/[^a-z]/g, '-')}`}><span className="scope-mark" />{name}</span> }
 function Button({ children, className = '', onClick, title, style }: { children: React.ReactNode; className?: string; onClick?: () => void; title?: string; style?: React.CSSProperties }) { return <button title={title} onClick={onClick} style={style} className={`ui-button ${className}`}>{children}</button> }
@@ -48,8 +16,9 @@ function newThreadId(): string {
 /** What actually happened to a requested write or removal, as reported by the backend. */
 type MemoryEvent = {
     event_id: string
-    event_type: 'MEMORY_COMMIT' | 'MEMORY_REVOKE'
-    status: 'SUCCESS' | 'ERROR' | 'CONFLICT' | 'REJECTED' | 'NOT_FOUND' | 'AMBIGUOUS' | 'SCOPE_REQUIRED'
+    event_type: 'MEMORY_COMMIT' | 'MEMORY_REVOKE' | 'MEMORY_QUESTION'
+    fact_id?: string | null
+    status: 'SUCCESS' | 'ERROR' | 'CONFLICT' | 'REJECTED' | 'NOT_FOUND' | 'AMBIGUOUS' | 'SCOPE_REQUIRED' | 'OPEN'
     subject?: string | null
     predicate?: string | null
     object?: string | null
@@ -67,16 +36,27 @@ function memoryEventTitle(event: MemoryEvent): string {
     return `${event.event_type === 'MEMORY_REVOKE' ? 'Nothing removed' : 'Not saved'}: ${fact}`
 }
 
+/** The fact to open in the inspector; only a committed fact still exists to be opened. */
+function storedFact(event: MemoryEvent): Selection | undefined {
+    if (event.event_type !== 'MEMORY_COMMIT' || event.status !== 'SUCCESS' || !event.fact_id) return undefined
+    return {
+        type: 'fact', id: event.fact_id, sourceName: event.subject ?? '', targetName: event.object ?? '',
+        predicate: event.predicate ?? '', scope: event.scope ?? 'default', status: 'active',
+    }
+}
+
 function toMemoryItem(event: MemoryEvent): ChatItem {
-    return { id: event.event_id, role: 'system', type: event.status === 'SUCCESS' ? 'committed' : 'write_rejected', scope: event.scope || 'AUTO', reason: event.detail || undefined, title: memoryEventTitle(event) }
+    // "Is Bob the same as Bob Smith?" is something the agent says, to be answered in the chat
+    if (event.event_type === 'MEMORY_QUESTION') return { id: event.event_id, role: 'agent', text: event.detail || '' }
+    return { id: event.event_id, role: 'system', type: event.status === 'SUCCESS' ? 'committed' : 'write_rejected', scope: event.scope || 'AUTO', reason: event.detail || undefined, title: memoryEventTitle(event), fact: storedFact(event) }
 }
 
 type ChatItem =
     | { id: string; role: 'user'; text: string }
     | { id: string; role: 'agent'; text: string; steps?: string[]; isThinkingCollapsed?: boolean }
-    | { id: string; role: 'system'; type: 'recalled' | 'denied' | 'committed' | 'write_rejected'; count?: number; scope: string; reason?: string; nodeId?: string; title?: string }
+    | { id: string; role: 'system'; type: 'recalled' | 'denied' | 'committed' | 'write_rejected'; count?: number; scope: string; reason?: string; title?: string; fact?: Selection }
 
-export default function AgentActivityModal({ onClose, onSelectNode }: { onClose: () => void; onSelectNode?: (n: any) => void }) {
+export default function AgentActivityModal({ onClose, onSelectNode }: { onClose: () => void; onSelectNode?: (selection: Selection) => void }) {
     const [pendingState, setPendingState] = useState<'pending' | 'submitting' | null>(null)
     const [pendingFact, setPendingFact] = useState<{ tuple: string; scope: string; subject?: string; predicate?: string; obj?: string; description?: string; quote?: string } | null>(null)
     const [approvalError, setApprovalError] = useState('')
@@ -87,51 +67,36 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
             description: fact.description || `${subject} ${predicate} ${obj}`.trim(),
             quote: fact.quote || '',
             tuple: `(${subject}, ${predicate}, ${obj})`,
-            scope: fact.scope || currentScopeRef.current
+            scope: fact.scope || 'AUTO'
         })
         setApprovalError('')
         setPendingState('pending')
     }
     const [inputMsg, setInputMsg] = useState('')
     const [isSending, setIsSending] = useState(false)
-    const [threadId, setThreadId] = useState<string>('')
-    const [currentScope, setCurrentScope] = useState('AUTO')
-    const currentScopeRef = useRef(currentScope)
-    useEffect(() => { currentScopeRef.current = currentScope }, [currentScope])
-    const [availableScopes, setAvailableScopes] = useState<string[]>(['AUTO', 'research', 'PROJECT:synapse', 'PROJECT:kryptodb', 'CONFIDENTIAL:vault'])
+    const [threadId, setThreadId] = useState(newThreadId)
+    const [chosenScope, setCurrentScope] = useState('AUTO')
     const [showScopePicker, setShowScopePicker] = useState(false)
-    const [agentsData, setAgentsData] = useState<Record<string, BackendAgent>>({})
     const [agentsLoading, setAgentsLoading] = useState(true)
     const [agentsError, setAgentsError] = useState('')
     const [messages, setMessages] = useState<ChatItem[]>([])
 
-    const [selectedAgent, setSelectedAgent] = useState('')
-
-    useEffect(() => {
-        if (typeof window !== 'undefined') {
-            const savedAgent = window.localStorage.getItem('kryptodb_active_agent')
-            if (savedAgent) setSelectedAgent(savedAgent)
-        }
-    }, [])
+    const [selectedAgent, setSelectedAgent] = useState(getActiveAgent)
     const [availableAgents, setAvailableAgents] = useState<BackendAgent[]>([])
+    const availableScopes = ['AUTO', ...(availableAgents.find(a => a.id === selectedAgent)?.allowed_scopes ?? []).filter(s => s !== '*')]
+    const currentScope = availableScopes.includes(chosenScope) ? chosenScope : 'AUTO'
     const [showAgentPicker, setShowAgentPicker] = useState(false)
 
-    const [selectedModel, setSelectedModel] = useState('gemini-2.5-flash')
-    const [availableModels, setAvailableModels] = useState<string[]>([
-        'gemini-2.5-flash',
-        'gemini-1.5-flash',
-        'gemini-2.0-flash',
-        'llama3.2',
-        'llama3.1',
-        'mistral',
-        'qwen2.5',
-        'gpt-4o-mini',
-        'deterministic-engine'
-    ])
+    const [selectedModel, setSelectedModel] = useState('')
+    const [availableModels, setAvailableModels] = useState<string[]>([])
     const [showModelPicker, setShowModelPicker] = useState(false)
-    const [ollamaUrl, setOllamaUrl] = useState('http://localhost:11434')
+    const [ollamaUrl, setOllamaUrl] = useState('')
 
-    const [wsStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected'>('connecting')
+    const [apiKey, setApiKeyState] = useState(getApiKey)
+    const [socketStatus, setWsStatus] = useState<'connecting' | 'connected' | 'disconnected' | 'unauthorized'>('connecting')
+    // Not ready until the agent is known: choosing one starts a new thread
+    const wsStatus = !apiKey ? 'unauthorized' : agentsLoading ? 'connecting' : socketStatus
+    const failedAttemptsRef = useRef(0)
     const [wsRetryCount, setWsRetryCount] = useState(0)
 
     const wsRef = useRef<WebSocket | null>(null)
@@ -146,43 +111,52 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
     }, [messages])
 
     useEffect(() => {
-        if (!threadId) return
-        const apiKey = typeof window !== 'undefined' ? (window.localStorage.getItem('kryptodb_api_key') || '') : ''
-        if (!apiKey) {
-            setWsStatus('disconnected')
-            return
-        }
-        setWsStatus('connecting')
-        const wsUrl = `${API_BASE.replace(/^http/, 'ws')}/chat/${threadId}/stream?token=${encodeURIComponent(apiKey)}`
-        const ws = new WebSocket(wsUrl)
+        const syncKey = () => setApiKeyState(getApiKey())
+        window.addEventListener(API_KEY_CHANGED, syncKey)
+        return () => window.removeEventListener(API_KEY_CHANGED, syncKey)
+    }, [])
+
+    useEffect(() => {
+        if (!apiKey) return
+        let retryTimer: ReturnType<typeof setTimeout> | undefined
+        const ws = new WebSocket(chatSocketUrl(threadId, apiKey))
         wsRef.current = ws
 
         ws.onopen = () => {
-            console.log("WebSocket connected!")
+            failedAttemptsRef.current = 0
             setWsStatus('connected')
-            setIsSending(false)
         }
-        ws.onerror = (err) => {
-            console.warn("WebSocket connection error:", err)
+        ws.onclose = (event) => {
+            wsRef.current = null
             setIsSending(false)
-        }
-        ws.onclose = () => {
-            console.log("WebSocket connection closed.")
-            if (wsRef.current === ws) wsRef.current = null
+            if (event.code === 4401) {
+                setWsStatus('unauthorized') // the key is invalid, so retrying cannot help
+                return
+            }
             setWsStatus('disconnected')
-            setIsSending(false)
-            // Auto reconnect after 3 seconds
-            setTimeout(() => setWsRetryCount(c => c + 1), 3000)
+            const delay = Math.min(30_000, 1000 * 2 ** failedAttemptsRef.current++)
+            retryTimer = setTimeout(() => setWsRetryCount(c => c + 1), delay)
         }
-        
+
         ws.onmessage = (e) => {
             const data = JSON.parse(e.data)
             if (data.type === "denied") {
-                setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'agent', text: `Access denied: ${data.reason || data.detail || 'Unauthorized'}` }])
+                const denial = String(data.reason || data.detail || 'Unauthorized')
+                const identityMismatch = denial.match(/Agent identity '([^']+)' cannot act as '([^']+)'/)
+                if (identityMismatch) {
+                    const authenticatedAgent = identityMismatch[1]
+                    setActiveAgent(authenticatedAgent)
+                    setMessages(prev => [...prev, {
+                        id: String(Date.now()) + Math.random(),
+                        role: 'agent',
+                        text: `This API key is bound to "${authenticatedAgent}". I switched the chat identity; please retry your message.`
+                    }])
+                } else {
+                    setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'agent', text: `Access denied: ${denial}` }])
+                }
                 setIsSending(false)
                 return
             }
-            console.log("WebSocket message received:", data)
             if (data.type === 'agent_status') {
                 setMessages(prev => {
                     const idx = prev.findIndex(m => m.id === 'streaming')
@@ -204,7 +178,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                 if (typeof data.content === 'string') {
                     contentText = data.content
                 } else if (Array.isArray(data.content)) {
-                    contentText = data.content.map((b: any) => b.text || '').join('')
+                    contentText = data.content.map((b: { text?: string }) => b.text || '').join('')
                 } else if (data.content) {
                     contentText = String(data.content)
                 }
@@ -233,9 +207,9 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                     return [...prev, { id: 'streaming', role: 'agent', text: newText, steps: [], isThinkingCollapsed: false }]
                 })
             } else if (data.type === 'recall_event') {
-                setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'system', type: 'recalled', count: data.count, scope: data.scope, nodeId: 'n4' }])
+                setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'system', type: 'recalled', count: data.count, scope: data.scope }])
             } else if (data.type === 'denial_event') {
-                setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'system', type: 'denied', scope: data.scope, reason: data.reason, nodeId: 'n7' }])
+                setMessages(prev => [...prev, { id: String(Date.now()) + Math.random(), role: 'system', type: 'denied', scope: data.scope, reason: data.reason }])
             } else if (data.type === 'pending_approval') {
                 showPendingFact(data.fact)
             } else if (data.type === 'memory_event') {
@@ -269,12 +243,23 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
             }
         }
         
-        return () => ws.close()
-    }, [threadId, wsRetryCount])
+        return () => {
+            // Closing on purpose must not schedule a reconnect
+            ws.onopen = ws.onmessage = ws.onclose = null
+            clearTimeout(retryTimer)
+            ws.close()
+        }
+    }, [apiKey, threadId, wsRetryCount])
 
     // Dragging & Resizing States
-    const [position, setPosition] = useState<{ x: number; y: number } | null>(null)
-    const [size, setSize] = useState<{ width: number; height: number }>({ width: 440, height: 560 })
+    const [size, setSize] = useState(() => ({
+        width: Math.min(440, window.innerWidth - 32),
+        height: Math.min(560, window.innerHeight - 80),
+    }))
+    const [position, setPosition] = useState(() => ({
+        x: Math.max(16, window.innerWidth - size.width - 24),
+        y: Math.max(16, window.innerHeight - size.height - 24),
+    }))
     const [isDragging, setIsDragging] = useState(false)
     const [isResizing, setIsResizing] = useState<string | null>(null)
 
@@ -289,26 +274,14 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         startYPos: number
     } | null>(null)
 
-    useEffect(() => {
-        if (typeof window !== 'undefined' && position === null) {
-            const initWidth = Math.min(440, window.innerWidth - 32)
-            const initHeight = Math.min(560, window.innerHeight - 80)
-            setSize({ width: initWidth, height: initHeight })
-            setPosition({
-                x: Math.max(16, window.innerWidth - initWidth - 24),
-                y: Math.max(16, window.innerHeight - initHeight - 24)
-            })
-        }
-    }, [])
-
     const handleDragStart = (e: React.MouseEvent) => {
         if ((e.target as HTMLElement).closest('button, input, select, .model-picker-popover, .drag-ignore')) {
             return
         }
         e.preventDefault()
         setIsDragging(true)
-        const currentX = position ? position.x : (window.innerWidth - size.width - 24)
-        const currentY = position ? position.y : (window.innerHeight - size.height - 24)
+        const currentX = position.x
+        const currentY = position.y
         dragStartRef.current = {
             startX: e.clientX,
             startY: e.clientY,
@@ -346,8 +319,8 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         e.preventDefault()
         e.stopPropagation()
         setIsResizing(handle)
-        const currentX = position ? position.x : (window.innerWidth - size.width - 24)
-        const currentY = position ? position.y : (window.innerHeight - size.height - 24)
+        const currentX = position.x
+        const currentY = position.y
         resizeStartRef.current = {
             handle,
             startX: e.clientX,
@@ -412,85 +385,55 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         }
     }, [isResizing])
 
-    const handleResetChat = () => {
+    const handleResetChat = useCallback(() => {
         setThreadId(newThreadId())
+        setWsStatus('connecting')
         setMessages([])
+        setIsSending(false)
         setPendingState(null)
         setPendingFact(null)
-    }
-
-    useEffect(() => {
-        const syncAgent = () => {
-            if (typeof window !== 'undefined') {
-                const saved = window.localStorage.getItem('kryptodb_active_agent')
-                if (saved) setSelectedAgent(saved)
-            }
-        }
-        syncAgent()
-        window.addEventListener('kryptodb_active_agent_changed', syncAgent)
-        return () => window.removeEventListener('kryptodb_active_agent_changed', syncAgent)
+        pendingAgentTextRef.current = ''
     }, [])
 
+    // Every agent change arrives here, whether made in this window or on the Agents page
     useEffect(() => {
-        setAgentsLoading(true)
-        setAgentsError('')
+        const syncAgent = () => {
+            const agent = getActiveAgent()
+            if (agent === selectedAgent) return
+            setSelectedAgent(agent)
+            handleResetChat() // a thread belongs to the agent that started it
+        }
+        window.addEventListener(ACTIVE_AGENT_CHANGED, syncAgent)
+        return () => window.removeEventListener(ACTIVE_AGENT_CHANGED, syncAgent)
+    }, [selectedAgent, handleResetChat])
+
+    useEffect(() => {
         apiFetch('/agents')
-            .then(r => r.ok ? r.json() : null)
-            .then(data => {
-                const list = normalizeAgents(data)
-                if (list.length > 0) {
-                    setAgentsData(Object.fromEntries(list.map((agent: BackendAgent) => [agent.id, agent])))
-                    setAvailableAgents(list)
-                    if (!list.some((agent: BackendAgent) => agent.id === selectedAgent)) setSelectedAgent(list[0].id)
-                    const rawScopes = (list.find((agent: BackendAgent) => agent.id === selectedAgent) || list[0]).allowed_scopes || []
-                    const agentScopes = Array.from(new Set(['AUTO', ...rawScopes]))
-                    if (agentScopes.length > 0) {
-                        setAvailableScopes(agentScopes)
-                        if (!agentScopes.includes(currentScope)) {
-                            setCurrentScope('AUTO')
-                        }
-                    }
-                } else {
-                    setAvailableAgents([])
-                    setAgentsError('No agent identities are registered with the gateway.')
-                }
+            .then(async res => {
+                if (!res.ok) throw new Error(await errorDetail(res))
+                const list = normalizeAgents(await res.json())
+                setAvailableAgents(list)
+                setAgentsError(list.length > 0 ? '' : 'No agent identities are registered with the gateway.')
+                if (list.length > 0 && !list.some(agent => agent.id === getActiveAgent())) setActiveAgent(list[0].id)
             })
-            .catch(() => setAgentsError('Could not load live agents from the gateway.'))
+            .catch((e: Error) => setAgentsError(e.message))
             .finally(() => setAgentsLoading(false))
-    }, [selectedAgent])
+    }, [apiKey])
 
     const handleSelectAgent = (agentName: string) => {
-        // A thread belongs to the agent that started it
-        if (agentName !== selectedAgent) handleResetChat()
-        setSelectedAgent(agentName)
-        if (typeof window !== 'undefined') {
-            window.localStorage.setItem('kryptodb_active_agent', agentName)
-            window.dispatchEvent(new Event('kryptodb_active_agent_changed'))
-        }
-        const rawScopes = agentsData[agentName]?.allowed_scopes || []
-        const agentScopes = Array.from(new Set(['AUTO', ...rawScopes]))
-        if (agentScopes.length > 0) {
-            setAvailableScopes(agentScopes)
-            if (!agentScopes.includes(currentScope)) {
-                setCurrentScope('AUTO')
-            }
-        }
+        setActiveAgent(agentName)
         setShowAgentPicker(false)
     }
 
     useEffect(() => {
-        if (!threadId) {
-            setThreadId(newThreadId())
-            return
-        }
         apiFetch(`/chat/${threadId}/history`)
             .then(r => r.ok ? r.json() : null)
             .then(data => {
                 if (data && Array.isArray(data.messages) && data.messages.length > 0) {
-                    const loaded: ChatItem[] = data.messages.map((m: any, idx: number) => ({
+                    const loaded: ChatItem[] = data.messages.map((m: { role: string; content: string }, idx: number) => ({
                         id: String(idx),
                         role: m.role === 'user' ? 'user' : 'agent',
-                        text: m.content || m.text || ''
+                        text: m.content
                     }))
                     setMessages(loaded)
                 }
@@ -510,16 +453,14 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
     }, [threadId])
 
     const handleSelectModel = async (model: string) => {
-        setSelectedModel(model)
         setShowModelPicker(false)
-        try {
-            await apiFetch('/config/model', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model })
-            })
-        } catch (e) {
-            console.warn('Model switch API call failed:', e)
+        const failure = await postJson('/config/model', { model })
+            .then(async res => res.ok ? '' : await errorDetail(res))
+            .catch(() => 'The server could not be reached.')
+        if (failure) {
+            setMessages(prev => [...prev, { id: crypto.getRandomValues(new Uint32Array(2)).join('-'), role: 'agent', text: `The model was not changed: ${failure}` }])
+        } else {
+            setSelectedModel(model)
         }
     }
 
@@ -528,19 +469,15 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         setPendingState('submitting')
         setApprovalError('')
         try {
-            const res = await apiFetch('/agent/approve', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ thread_id: threadId, approved })
-            })
-            const data = await res.json().catch(() => ({}))
+            const res = await postJson('/agent/approve', { thread_id: threadId, approved })
             if (!res.ok) {
                 setApprovalError(res.status === 403
                     ? 'Only an admin key can approve or reject this write.'
-                    : String(data.detail || `The request failed (HTTP ${res.status}).`))
+                    : await errorDetail(res))
                 setPendingState('pending')
                 return
             }
+            const data = await res.json()
             setMessages(prev => [...prev, ...(data.system_events as MemoryEvent[]).map(toMemoryItem)])
             if (data.pending_interrupts.length > 0) {
                 showPendingFact(data.pending_interrupts[0].candidate_fact)
@@ -557,11 +494,12 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
     const handleSendMessage = async () => {
         if (!inputMsg.trim()) return
         
-        // If WebSocket is not ready, we can't send.
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-             setMessages(prev => [...prev, { id: String(Date.now()), role: 'agent', text: 'Error: WebSocket not connected. Reconnecting... please wait.' }])
-             if (wsStatus === 'disconnected') setWsRetryCount(c => c + 1)
-             return
+        if (wsStatus !== 'connected' || wsRef.current?.readyState !== WebSocket.OPEN) {
+            const text = wsStatus === 'unauthorized'
+                ? 'Not connected: set a valid API key under Agents & Access.'
+                : 'Not connected to the server. Reconnecting; please try again in a moment.'
+            setMessages(prev => [...prev, { id: String(Date.now()), role: 'agent', text }])
+            return
         }
         
         const userText = inputMsg
@@ -584,21 +522,13 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
         }
     }
 
-    const handleSystemClick = (nodeId?: string) => {
-        if (nodeId && onSelectNode) {
-            onSelectNode({ id: nodeId, label: nodeId })
-        }
-    }
-
     return (
         <div
             className={`agent-activity-floating-popup ${isDragging ? 'is-dragging' : ''}`}
             style={{
                 position: 'fixed',
-                left: position ? `${position.x}px` : undefined,
-                top: position ? `${position.y}px` : undefined,
-                right: position ? 'auto' : '24px',
-                bottom: position ? 'auto' : '24px',
+                left: `${position.x}px`,
+                top: `${position.y}px`,
                 width: `${size.width}px`,
                 height: `${size.height}px`,
             }}
@@ -620,9 +550,9 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                         <span className="drag-grip" title="Drag to move chat window">
                             <GripHorizontal size={14} />
                         </span>
-                        <span className="live-badge" title={wsStatus === 'connected' ? 'Connected' : wsStatus === 'connecting' ? 'Connecting...' : 'Offline (Auto-reconnecting)'}>
+                        <span className="live-badge" title={wsStatus === 'connected' ? 'Connected' : wsStatus === 'connecting' ? 'Connecting...' : wsStatus === 'unauthorized' ? 'No valid API key' : 'Offline (reconnecting)'}>
                             <span className={`status-dot ${wsStatus === 'connected' ? 'active' : wsStatus === 'connecting' ? 'pending' : 'failed'}`} /> 
-                            {wsStatus === 'connected' ? 'live' : wsStatus === 'connecting' ? 'connecting' : 'offline'}
+                            {wsStatus === 'connected' ? 'live' : wsStatus === 'connecting' ? 'connecting' : wsStatus === 'unauthorized' ? 'no access' : 'offline'}
                         </span>
                         <span className="session-id">{threadId}</span>
                     </div>
@@ -661,7 +591,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                         title="Select LLM Model"
                     >
                         <Zap size={11} className="zap-icon" />
-                        <span>{selectedModel}</span>
+                        <span>{selectedModel || 'No model loaded'}</span>
                         <ChevronDown size={10} />
                     </button>
                 </div>
@@ -816,8 +746,8 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                             <div
                                 key={msg.id}
                                 className={`inline-narration ${msg.type}`}
-                                onClick={() => handleSystemClick(msg.nodeId)}
-                                title="Click to highlight graph node"
+                                onClick={msg.fact && onSelectNode ? () => onSelectNode(msg.fact!) : undefined}
+                                title={msg.fact ? 'Show this fact in the graph' : undefined}
                             >
                                 <span className="narration-title">
                                     ↳ {msg.type === 'recalled'
@@ -852,7 +782,7 @@ export default function AgentActivityModal({ onClose, onSelectNode }: { onClose:
                         </div>
                         {pendingFact.quote && (
                             <div className="pending-quote" style={{ fontSize: '11px', fontStyle: 'italic', color: '#cbd5e1', margin: '4px 0', borderLeft: '2px solid #38bdf8', paddingLeft: '6px' }}>
-                                Quote: "{pendingFact.quote}"
+                                Quote: &ldquo;{pendingFact.quote}&rdquo;
                             </div>
                         )}
                         <div className="pending-scope-row" style={{ marginTop: '4px' }}>

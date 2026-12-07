@@ -7,12 +7,14 @@ predicate registry membership, placeholder rejection, and source event authentic
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Optional, Set
+from typing import Any, Optional, Set
 
 from kryptodb.core.context import RequestContext
-from kryptodb.core.memory.entity_resolution import normalize_entity_name
+from kryptodb.core.memory.conversation import is_pronoun
+from kryptodb.core.memory.entity_names import normalize_entity_name
 from kryptodb.core.memory.predicates import predicate_registry
-from kryptodb.core.ports import Event, EventStore
+from kryptodb.core.memory.sensitive import Sensitivity, classify
+from kryptodb.core.ports import EventStore
 from kryptodb.core.settings import settings
 
 logger = logging.getLogger("kryptodb.core.memory.write_policy")
@@ -55,14 +57,8 @@ VAGUE_PREDICATES: Set[str] = {
     "ASSOCIATED_WITH",
 }
 
-# Sensitive predicates requiring human confirmation if write scope is restricted
-SENSITIVE_PREDICATES: Set[str] = {
-    "HAS_PASSWORD",
-    "HAS_SSN",
-    "CREDIT_CARD",
-    "MEDICAL_CONDITION",
-    "BIOMETRIC_DATA",
-}
+class ApprovalRequiredError(WritePolicyViolation):
+    """Raised for a fact that may only be stored once a person has approved it."""
 
 
 def validate_proposal(
@@ -79,11 +75,15 @@ def validate_proposal(
     is_hypothetical: bool = False,
     source_message_role: Optional[str] = None,
     full_turn_text: Optional[str] = None,
+    description: Optional[str] = None,
+    sensitivity: Any = None,
     **kwargs: Any,
-) -> None:
-    """Enforces write-time integrity on memory proposals."""
+) -> Sensitivity:
+    """Enforces write-time integrity on memory proposals. Returns how sensitive the fact is."""
     if isinstance(subject, dict):
         d = subject
+        description = d.get("description", description)
+        sensitivity = d.get("sensitivity", sensitivity)
         s = d.get("subject", "")
         p = d.get("predicate", "")
         o = d.get("obj", "") or d.get("object", "")
@@ -107,11 +107,20 @@ def validate_proposal(
     clean_pred = p.strip()
     clean_obj = o.strip()
 
+    found = classify(clean_subj, clean_pred, clean_obj, texts=(description,), marked=sensitivity)
+    if found == Sensitivity.CREDENTIAL:
+        raise WritePolicyViolation("Passwords, keys and card numbers are never stored in memory.")
+
     # 2. Placeholder object rejection
     if clean_obj.lower() in DISALLOWED_OBJECTS:
         raise WritePolicyViolation(
             f"Rejected placeholder object '{o}': placeholders like Object, Unknown, None, null, or value are prohibited."
         )
+
+    # A stored pronoun means nothing outside the conversation it came from
+    for name in (clean_subj, clean_obj):
+        if is_pronoun(name):
+            raise WritePolicyViolation(f"'{name}' does not say who or what is meant. Use the name instead.")
 
     # 3. Subject-Object identity rejection
     if normalize_entity_name(clean_subj) == normalize_entity_name(clean_obj):
@@ -197,3 +206,5 @@ def validate_proposal(
             raise WritePolicyViolation(
                 f"Fact evidence missing: neither subject '{clean_subj}' nor object '{clean_obj}' appears in source message."
             )
+
+    return found

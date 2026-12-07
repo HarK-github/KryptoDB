@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -13,11 +12,9 @@ from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
 from kryptodb.infrastructure.crypto import (
     BlindIndex,
     DecryptionKeyError,
-    EnvelopeCipher,
     IntegrityMismatchError,
     LocalKeyFileProvider,
     generate_key_file,
-    normalize,
 )
 from kryptodb.infrastructure.neo4j.encrypted_queries import (
     ATOMIC_SUPERSEDE_ENCRYPTED_FACT_QUERY,

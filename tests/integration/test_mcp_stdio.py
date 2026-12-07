@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import socket
 import sys
 import uuid
 from pathlib import Path
-from urllib.parse import urlparse
 
 import pytest
 
@@ -19,12 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture
-def mcp_session():
-    address = urlparse(os.environ.get("NEO4J_URI", "bolt://localhost:7687"))
-    try:
-        socket.create_connection((address.hostname, address.port or 7687), timeout=2).close()
-    except OSError as exc:
-        pytest.skip(f"Neo4j is not reachable: {exc}")
+def mcp_session(live_neo4j):
     from fastmcp import Client
     from fastmcp.client.transports import StdioTransport
 

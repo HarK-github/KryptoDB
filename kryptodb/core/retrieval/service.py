@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -56,10 +55,30 @@ class RetrievalService:
         max_hops: int = 2,
         relevance_cutoff: Optional[float] = None,
         now: Optional[datetime] = None,
+        include_superseded: bool = False,
+        recorded_since: Optional[datetime] = None,
+        recorded_until: Optional[datetime] = None,
     ) -> List[AttributedMemoryResult]:
+        """Searches memory.
+
+        include_superseded adds facts that were since replaced. recorded_since/recorded_until
+        return what was saved in that period. A retriever without support for these raises
+        NotImplementedError, because ignoring them would give a wrong answer.
+        """
+        history = {
+            name: value
+            for name, value in (
+                ("include_superseded", include_superseded),
+                ("recorded_since", recorded_since),
+                ("recorded_until", recorded_until),
+            )
+            if value
+        }
         with tracer.start_as_current_span("retrieval.search") as span:
             span.set_attribute("query", query)
             span.set_attribute("tenant_id", tenant_id)
+            if history and not getattr(self.retriever, "supports_history", False):
+                raise NotImplementedError("This storage mode cannot search past facts or by date.")
             if self.retriever is not None:
                 from kryptodb.core.context import RequestContext
                 # "*" is the caller's explicit, already-authorized request for every scope in the
@@ -78,6 +97,7 @@ class RetrievalService:
                     top_k=top_k,
                     max_hops=max_hops,
                     relevance_cutoff=relevance_cutoff,
+                    **history,
                 )
             return self._search_graphrag(
                 query, tenant_id, None if "*" in (active_scopes or []) else active_scopes, top_k, max_hops, relevance_cutoff, now
@@ -96,7 +116,6 @@ class RetrievalService:
         if not query or not query.strip():
             return []
 
-        from kryptodb.core.memory.entity_resolution import normalize_entity_name
         from kryptodb.core.settings import settings
 
         dt_now = now or datetime.now(timezone.utc)

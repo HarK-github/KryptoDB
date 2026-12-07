@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from datetime import datetime, timezone
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.embeddings.embedder import LocalSentenceEmbedder

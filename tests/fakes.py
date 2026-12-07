@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from kryptodb.core.context import RequestContext
@@ -16,6 +15,7 @@ from kryptodb.core.memory.turn_analysis import (
     SegmentType,
     TurnAnalysisResult,
 )
+from kryptodb.core.memory.entity_names import name_key, normalize_entity_name
 from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
 from kryptodb.core.ports import (
     CandidateItem,
@@ -23,11 +23,10 @@ from kryptodb.core.ports import (
     EntityRecord,
     EpisodeSummary,
     Event,
-    EventStore,
-    MemoryStore,
+    KnownName,
+    NameLink,
     PathResult,
     PathStep,
-    Reranker,
     ScoredItem,
 )
 
@@ -93,20 +92,6 @@ class FakeMemoryStore:
         if fact.valid_until and fact.valid_until <= context.now:
             return False
         return True
-
-    def add_entity(
-        self, id: str, name: str, context: RequestContext, metadata: Optional[Dict[str, Any]] = None
-    ) -> EntityRecord:
-        record = EntityRecord(
-            id=id,
-            name=name,
-            tenant_id=context.tenant_id,
-            created_at=context.now,
-            embedding=self.embedder.embed(name),
-            metadata=metadata or {},
-        )
-        self.entities[(context.tenant_id, name.lower())] = record
-        return record
 
     def write_fact(self, fact: MemoryRecord, context: RequestContext) -> MemoryRecord:
         # Create entities if they don't exist
@@ -220,17 +205,14 @@ class FakeMemoryStore:
         scored.sort(key=lambda s: s.score, reverse=True)
         return scored[:top_k]
 
-    def find_entity(self, name: str, context: RequestContext) -> Optional[EntityRecord]:
-        key = (context.tenant_id, name.lower())
-        return self.entities.get(key)
-
-    def search_entities(
-        self, query: str, context: RequestContext, limit: int = 50
-    ) -> List[EntityRecord]:
-        return [
-            e for (tenant, _), e in self.entities.items()
-            if tenant == context.tenant_id
-        ][:limit]
+    def list_incident_facts(self, subject: str, context: RequestContext, limit: int = 25) -> List[Dict[str, Any]]:
+        name = normalize_entity_name(subject)
+        found = [
+            {"id": f.id, "subject": f.subject, "predicate": f.predicate, "object": f.object}
+            for f in self.facts.values()
+            if self._matches_context(f, context) and name in (normalize_entity_name(f.subject), normalize_entity_name(f.object))
+        ]
+        return found[:limit]
 
     def revoke_by_user(self, user_id: str, context: RequestContext) -> int:
         count = 0
@@ -300,6 +282,68 @@ class FakeMemoryStore:
                         )
 
         return paths[:max_results]
+
+
+class FakeEntityNames:
+    """In-memory EntityNameStore working on a FakeMemoryStore. Embeddings come from `similarities`."""
+
+    def __init__(self, store: "FakeMemoryStore", similarities: Optional[Dict[frozenset, float]] = None):
+        self.store = store
+        self.similarities = similarities or {}
+        self.links_by_key: Dict[tuple, Dict[str, NameLink]] = {}
+        self._asked = ""
+
+    def _facts(self, tenant_id, scope):
+        return [f for f in self.store.facts.values() if (f.tenant_id, f.scope) == (tenant_id, scope)]
+
+    def links(self, names, tenant_id, scope):
+        self._asked = names[-1]
+        return [link for n in names for link in self.links_by_key.get((tenant_id, scope, n), {}).values()]
+
+    def known_names(self, tenant_id, scope, now, vector=None):
+        found = {}
+        for f in self._facts(tenant_id, scope):
+            if f.status == MemoryStatus.ACTIVE:
+                ends = [f.subject] if f.predicate == "ALSO_KNOWN_AS" else [f.subject, f.object]
+                found.update({normalize_entity_name(n): n for n in ends})
+        return [KnownName(n, self.similarities.get(frozenset((self._asked, name_key(n))))) for n in found.values()]
+
+    def claim(self, name, key, tenant_id, scope, now, unchecked=False):
+        links = self.links_by_key.setdefault((tenant_id, scope, key), {})
+        own = next((link for link in links.values() if link.kind == "own"), None)
+        if own is None:
+            own = NameLink(name, "own", unchecked)
+        elif not unchecked:
+            own = NameLink(own.entity, "own", False)
+        links[normalize_entity_name(own.entity)] = own
+        return own.entity
+
+    def link(self, name, entity, kind, source, tenant_id, scope, now):
+        links = self.links_by_key.setdefault((tenant_id, scope, name_key(name)), {})
+        links.pop(normalize_entity_name(name), None)
+        if kind == "strong":
+            links.clear()
+        links[normalize_entity_name(entity)] = NameLink(entity, kind)
+
+    def unlink(self, name, entity, tenant_id, scope):
+        self.links_by_key.get((tenant_id, scope, name_key(name)), {}).pop(normalize_entity_name(entity), None)
+
+    def move_facts(self, source, target, tenant_id, scope, now, single_valued, written_as=None, session_id=None):
+        moved = 0
+        for f in self._facts(tenant_id, scope):
+            for end in ("subject", "object"):
+                written = f.metadata.get(f"{end}_written") or getattr(f, end)
+                if normalize_entity_name(getattr(f, end)) != normalize_entity_name(source) or (
+                    end == "object" and f.predicate == "ALSO_KNOWN_AS"
+                ):
+                    continue
+                if written_as and name_key(written) != name_key(written_as):
+                    continue
+                if session_id and f.metadata.get("session_id") != session_id:
+                    continue
+                self.store.facts[f.id] = f.model_copy(update={end: target, "metadata": {**f.metadata, f"{end}_written": written}})
+                moved += 1
+        return moved
 
 
 class FakeEventStore:

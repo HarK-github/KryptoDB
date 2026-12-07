@@ -16,7 +16,7 @@
 - **Dynamic Schema Evolution**: Novel predicates are dynamically classified into cardinality rules (`Cardinality.ONE` vs `Cardinality.MANY`) at runtime.
 - **Hybrid Reciprocal Rank Fusion (RRF)**: 384-dimensional cosine vector similarity search executed in parallel with Lucene BM25 fulltext search, fused with rank reciprocity ($k=60$) and semantic vector seed fallback.
 - **Cycle-Safe Multi-Hop Traversal**: Bounded 1-to-2 hop associative Cypher graph traversal with explicit cycle suppression ($s \ne t \land s \ne \text{mid} \land \text{mid} \ne t$) and hub degree control ($\le 50$).
-- **Scale-Harmonized Composite Reranking**: Normalized cross-encoder scoring, mean edge confidence, recency decay, and hop penalties.
+- **Scale-Harmonized Composite Reranking**: Relevance by shared words or meaning, mean edge confidence, recency decay, and hop penalties.
 - **Single Choke Point Multitenancy**: Strict enforcement of `tenant_id`, allowed scopes, active lifecycle status, and temporal validity through `RequestContext` and `FilterBuilder`.
 - **Human-in-the-Loop (HITL) Gating**: LangGraph state machine interrupts on sensitive scopes (`CONFIDENTIAL`, `RESTRICTED`), backed by durable checkpointers and rejection auditing.
 - **Real-Time WebGL Visualizer**: Next.js 16 / React 19 interface with 3D Earth Graph, Sigma.js ForceAtlas2 graph physics, and animated particle retrieval paths.
@@ -73,7 +73,7 @@ flowchart TD
         Neo4j_Queries["Centralized Cypher Repository<br/>(kryptodb/infrastructure/neo4j/queries.py)"]
         Neo4j_DB[("Neo4j 5.x Graph Database<br/>• Entity & Fact Vector Indexes<br/>• Fulltext Lucene Indexes")]
         Redis_DB[("Redis 7.x Queue / Cache")]
-        Sentence_Emb["LocalSentenceEmbedder & CrossEncoderReranker<br/>(kryptodb/infrastructure/embeddings/sentence_transformer.py)"]
+        Sentence_Emb["LocalSentenceEmbedder<br/>(kryptodb/infrastructure/embeddings/sentence_transformer.py)"]
     end
 
     Consumers --> Ingress
@@ -158,15 +158,18 @@ sequenceDiagram
    - Rejection of synthetic/placeholder entities (`Object`, `None`, `Unknown`, `value`).
    - Rejection of non-user source roles (preventing assistant hallucination feedback).
    - Rejection of speculative or hypothetical statements.
+   - Refusal of passwords, keys and card numbers; approval for health and ID facts ([`sensitive.py`](../kryptodb/core/memory/sensitive.py)).
 3. **[`DeltaExtractor`](../kryptodb/core/memory/delta_extractor.py)**: Takes active entity subgraph priors and conversation history to extract relative deltas (e.g., database upgrades, date shifts like *"push back 10 days"*, and pronoun coreferences).
-4. **[`EntityResolver`](../kryptodb/core/memory/entity_resolution.py)**: Employs conservative identity resolution:
-   - Auto-merges strictly on exact normalized name matching (`norm_name`) + compatible entity type.
-   - Near matches ($\ge 0.70$ edit distance or prefix overlap, or vector $\ge 0.82$) produce `POSSIBLE_SAME_AS` candidates and prompt clarifications (*"Did you mean Alice Chen?"*).
-   - Optional pluggable `AliasArbiter` callback (`arbitrate_aliases()`) arbitrates candidate blocks (capped at 50) with strict safety invariants: any omitted candidate falls back to a singleton cluster `[name]`, and incompatible types or `< 0.90` confidence merges are split back to singletons.
+4. **[`EntityResolver`](../kryptodb/core/memory/entity_resolution.py)**: Decides which entity a name means, within the scope being written to:
+   - Names that differ only in case, articles, hyphens or company endings are the same, by [rule](../kryptodb/core/memory/entity_names.py). Different version numbers never are.
+   - Similar names (spelling, meaning, initials) are only candidates. The [`LLMNameJudge`](../kryptodb/core/memory/name_judge.py) sees the conversation and the stored facts and answers same, different or unsure.
+   - Unsure, or no model: the names stay separate. If unsure, the user is asked, and the answer is remembered.
+   - Full aliases ("K8s") always apply. Part of a name or a nickname ("Bob") is checked again in each chat.
+   - Every fact keeps the name as written, so a wrong merge can be undone.
 5. **[`EntitySummarizer`](../kryptodb/core/memory/entity_summarizer.py)**: Event-driven Hub Entity Summarizer triggered on `commit` / `supersede` / `revoke` when active degree $\ge$ `KRYPTODB_HUB_SUMMARY_MIN_DEGREE` (default `3`), producing an `EntityProfile` sealed via `EnvelopeCipher` (`AAD = kdb:v1:{scope}:{entity_id}:profile`) in encrypted mode.
 5. **[`PredicateRegistry`](../kryptodb/core/memory/predicates.py)**: Manages semantic predicates and cardinality:
-   - **`Cardinality.ONE` (Functional)**: e.g., `LIVES_IN`, `WORKS_FOR` (per ADR 0002), `RUNS_ENGINE`, `LEAD_ARCHITECT`, `USES`, `DEPLOYED_ON`. New incoming higher-confidence facts supersede older active facts.
-   - **`Cardinality.MANY` (Relational)**: e.g., `MEMBER_OF`, `CONTRIBUTES_TO`, `OWNS`, `HAS_SKILL`. Multiple target entities coexist.
+   - **`Cardinality.ONE` (Functional)**: e.g., `LIVES_IN`, `WORKS_FOR` (per ADR 0002), `RUNS_ENGINE`, `LEAD_ARCHITECT`, `DEPLOYED_ON`. New incoming higher-confidence facts supersede older active facts.
+   - **`Cardinality.MANY` (Relational)**: e.g., `MEMBER_OF`, `CONTRIBUTES_TO`, `OWNS`, `HAS_SKILL`, `USES`. Multiple target entities coexist. One of them is replaced only if the message says that it changed.
    - **Dynamic Schema Evolution**: Unseen predicates are auto-registered with `Cardinality.MANY` or inferred cardinality without schema crashes.
 6. **[`ConflictEngine`](../kryptodb/core/memory/conflicts.py)**: Detects contradictions between existing active facts and new proposals, executing atomic supersession transitions.
 7. **[`RejectionStore`](../kryptodb/core/memory/rejection_store.py)**: Tracks human reviewer rejections by hash `(agent_id, subject, predicate, object, scope)` to ensure declined proposals are never re-proposed.

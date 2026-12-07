@@ -16,6 +16,8 @@ load_dotenv()
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from kryptodb.agent_runtime.langgraph.facts import describe_failures
+from kryptodb.core.message_text import message_text
 from kryptodb.core.context import RequestContext
 from kryptodb.core.identity.authentication import authenticator
 from kryptodb.core.identity.policy import PolicyDeniedError, policy_engine
@@ -40,7 +42,7 @@ except ImportError:
 
 # ── Active LLM & Model Registry ─────────────────────────────────────────────
 
-ACTIVE_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-2.5-flash-lite")
+ACTIVE_LLM_MODEL = os.environ.get("LLM_MODEL", "gemini-3.5-flash-lite")
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 
 
@@ -61,7 +63,7 @@ def get_active_llm():
     if ACTIVE_LLM_MODEL.startswith("gpt-"):
         try:
             from langchain_openai import ChatOpenAI
-            return ChatOpenAI(model=ACTIVE_LLM_MODEL)
+            return ChatOpenAI(model=ACTIVE_LLM_MODEL, max_retries=6)  # rate limits: wait rather than answer without the LLM
         except Exception as exc:
             logger.warning("Failed to instantiate OpenAI model '%s': %s", ACTIVE_LLM_MODEL, exc)
             return None
@@ -146,7 +148,7 @@ class ModelConfigChange(BaseModel):
 # ── Agent runs (shared by HTTP, WebSocket and approval) ────────────────────
 
 PENDING_APPROVAL_MESSAGE = (
-    "Pending Human Approval: This memory write involves a sensitive scope and requires human authorization."
+    "Pending Human Approval: This memory write involves sensitive information and requires human authorization."
 )
 
 
@@ -157,8 +159,7 @@ def _thread_config(thread_id: str) -> Dict[str, Any]:
 def _authorize_thread(context: RequestContext, values: Dict[str, Any], action: str) -> None:
     """Raises PolicyDeniedError unless the caller may use an existing thread.
 
-    Stricter than PolicyEngine alone, which lets any wildcard-scope key cross tenants: only
-    admins may open another principal's thread, or one that predates tenant tracking.
+    Only admins may open another principal's thread, or one that predates tenant tracking.
     """
     if not values or context.role == "admin":
         return
@@ -199,9 +200,10 @@ def _authorize_turn(
 def _turn_input(message: str, agent_id: str, tenant_id: str, user_scope: str) -> Dict[str, Any]:
     """Input for a new turn. Per-turn fields are cleared because the checkpointer keeps old values."""
     from langchain_core.messages import HumanMessage
+    from kryptodb.core.memory.sensitive import without_credentials
 
     return {
-        "messages": [HumanMessage(content=message)],
+        "messages": [HumanMessage(content=without_credentials(message))],
         "agent_id": agent_id,
         "tenant_id": tenant_id,
         "user_scope": user_scope,
@@ -271,7 +273,7 @@ def list_available_models(context: RequestContext = Depends(require_context)):
         pass
 
     defaults = [
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
         "gemini-1.5-flash",
         "gemini-2.0-flash",
         "gemini-1.5-pro",
@@ -317,8 +319,8 @@ def get_chat_history(thread_id: str, context: RequestContext = Depends(require_c
     messages = []
     for m in values.get("messages", []):
         # Tool calls and tool results are internal, not part of the conversation
-        if m.type in ("human", "ai") and m.content:
-            messages.append({"role": "user" if m.type == "human" else "agent", "content": m.content})
+        if m.type in ("human", "ai") and message_text(m):
+            messages.append({"role": "user" if m.type == "human" else "agent", "content": message_text(m)})
 
     return {
         "thread_id": thread_id,
@@ -360,25 +362,27 @@ async def agent_chat(req: AgentChatRequest, request: Request, context: RequestCo
 
     values = after.values
     pending = _pending_approvals(after)
+    events = _new_events(before.values, values)
+    reply = (
+        values.get("final_response")
+        or values.get("reasoning_output")
+        or (PENDING_APPROVAL_MESSAGE if pending else _last_agent_text(values))
+    )
     return {
         "thread_id": thread_id,
         "status": "pending_approval" if pending else values.get("status", "completed"),
-        "agent_response": (
-            values.get("final_response")
-            or values.get("reasoning_output")
-            or (PENDING_APPROVAL_MESSAGE if pending else _last_agent_text(values))
-        ),
+        "agent_response": "\n\n".join(filter(None, (reply, describe_failures(events)))),
         "reasoning": values.get("reasoning_output"),
         "recalled_facts": values.get("recalled_facts", []),
         "denied_recalls": values.get("denied_recalls", []),
         "pending_facts": values.get("pending_facts", []),
-        "system_events": _new_events(before.values, values),
+        "system_events": events,
         "pending_interrupts": pending,
     }
 
 
 def _last_agent_text(values: Dict[str, Any]) -> str:
-    return next((m.content for m in reversed(values.get("messages", [])) if m.type == "ai" and m.content), "")
+    return next((message_text(m) for m in reversed(values.get("messages", [])) if m.type == "ai" and message_text(m)), "")
 
 
 @router.post("/agent/approve")
@@ -387,7 +391,7 @@ async def agent_approve(
 ):
     """Resume agent execution following HITL write approval or rejection."""
     if context.role != "admin":
-        # require_admin_context also admits wildcard-scope agent keys, which must not approve writes
+        # require_admin_context also admits keys granted the "*" permission, which are still agents
         raise HTTPException(status_code=403, detail="Approving memory writes requires an admin key")
     if Command is None:
         raise HTTPException(status_code=500, detail="LangGraph is not available")
@@ -433,6 +437,8 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
     token = auth_header.split(" ", 1)[1].strip() if auth_header.lower().startswith("bearer ") else websocket.query_params.get("token")
     claims = authenticator.verify_token(token) if token else None
     if not claims:
+        # Browsers only see a close code sent after the handshake; without it they would keep retrying
+        await websocket.accept()
         await websocket.close(code=4401)
         return
 
@@ -472,13 +478,37 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                 continue
 
             turn = _turn_input(data.get("message", ""), agent_id, ws_context.tenant_id, user_scope)
+            active_llm = get_active_llm()
+            if active_llm is None and ACTIVE_LLM_MODEL != "deterministic-engine":
+                await websocket.send_json({
+                    "type": "agent_status",
+                    "status": f"Warning: LLM '{ACTIVE_LLM_MODEL}' is unavailable (missing API key or unreachable). Using deterministic fallback.",
+                })
 
             try:
-                events = await asyncio.to_thread(
-                    _run_as, ws_context, token, agent_id, ws_context.tenant_id,
-                    lambda: list(graph.stream(turn, config, stream_mode=["messages", "updates"])),
-                )
-                for mode, payload in events:
+                loop = asyncio.get_running_loop()
+                queue: asyncio.Queue = asyncio.Queue()
+                _SENTINEL = object()
+
+                def _produce_stream():
+                    try:
+                        def _iter():
+                            for item in graph.stream(turn, config, stream_mode=["messages", "updates"]):
+                                loop.call_soon_threadsafe(queue.put_nowait, ("item", item))
+                        _run_as(ws_context, token, agent_id, ws_context.tenant_id, _iter)
+                    except Exception as exc:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("exc", exc))
+                    finally:
+                        loop.call_soon_threadsafe(queue.put_nowait, ("done", _SENTINEL))
+
+                producer_task = asyncio.create_task(asyncio.to_thread(_produce_stream))
+                while True:
+                    kind, payload_item = await queue.get()
+                    if kind == "done":
+                        break
+                    if kind == "exc":
+                        raise payload_item
+                    mode, payload = payload_item
                     if mode == "messages":
                         tok, metadata = payload
                         msg_class = type(tok).__name__
@@ -489,7 +519,7 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                             continue
                         await websocket.send_json({
                             "type": "agent_token",
-                            "content": tok.content if hasattr(tok, "content") else str(tok),
+                            "content": message_text(tok),
                             "is_chunk": msg_class == "AIMessageChunk",
                         })
                     elif mode == "updates":
@@ -532,18 +562,12 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                                     if not isinstance(update_messages, (list, tuple)):
                                         update_messages = [update_messages]
                                     for update_message in reversed(update_messages):
-                                        content = getattr(update_message, "content", None)
-                                        if content is None and isinstance(update_message, dict):
-                                            content = update_message.get("content")
-                                        if isinstance(content, list):
-                                            content = "".join(
-                                                block.get("text", "") if isinstance(block, dict) else str(block)
-                                                for block in content
-                                            )
+                                        is_dict = isinstance(update_message, dict)
+                                        content = message_text(update_message.get("content") if is_dict else update_message)
                                         if content:
                                             await websocket.send_json({
                                                 "type": "agent_token",
-                                                "content": str(content),
+                                                "content": content,
                                                 "is_chunk": False,
                                             })
                                             break
@@ -562,6 +586,7 @@ async def chat_stream_websocket(websocket: WebSocket, thread_id: str):
                                         "count": len(recalled),
                                         "scope": ", ".join(sorted({f.get("scope") or user_scope for f in recalled})),
                                     })
+                await producer_task
                 after = await asyncio.to_thread(graph.get_state, config)
                 for event in _new_events(before.values, after.values):
                     await websocket.send_json({"type": "memory_event", "event": event})

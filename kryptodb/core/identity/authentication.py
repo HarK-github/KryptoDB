@@ -96,17 +96,6 @@ class Authenticator:
         """Changes whenever another connection, such as another process, commits to the key store."""
         return self._conn.execute("PRAGMA data_version").fetchone()[0]
 
-    def reconfigure_db(self, db_path: str | Path) -> None:
-        """Switches the backing SQLite database (useful for tests and runtime reconfiguration)."""
-        with self._lock:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._db_path = str(db_path)
-            self._conn = self._init_db(self._db_path)
-            self._load_keys_from_db()
-
     @staticmethod
     def _hash_key(raw_key: str) -> str:
         return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()

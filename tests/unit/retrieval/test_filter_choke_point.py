@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 import pytest
 
 from kryptodb.core.context import RequestContext, create_system_context
@@ -121,4 +121,4 @@ def test_ast_scan_choke_point_enforcement():
                         if not filter_guard.search(context_window):
                             violations.append(f"{filepath}:{idx + 1}: {line.strip()}")
 
-    assert not violations, f"Found ungoverned Cypher queries touching :FACT without filter:\n" + "\n".join(violations)
+    assert not violations, "Found ungoverned Cypher queries touching :FACT without filter:\n" + "\n".join(violations)

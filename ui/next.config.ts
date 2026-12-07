@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   output: "standalone",
+  allowedDevOrigins: ["127.0.0.1", "localhost"],
   async rewrites() {
     // BACKEND_URL is resolved by the Next.js container. The public URL may
     // intentionally point at localhost for browser-side WebSocket traffic.

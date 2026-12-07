@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence
+from typing import Optional, Sequence
 from pydantic import BaseModel
 
 
@@ -16,6 +16,8 @@ class ProvenanceStep(BaseModel):
     scope: str = "default"
     confidence: float = 1.0
     status: str = "active"
+    valid_from: Optional[str] = None
+    valid_until: Optional[str] = None
 
 
 def format_citation(

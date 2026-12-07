@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import Any, Dict, Optional, Set, Union
+from typing import Any, Set
 
 logger = logging.getLogger("kryptodb.core.memory.rejections")
 

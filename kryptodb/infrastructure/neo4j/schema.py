@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict
 
+from kryptodb.infrastructure.neo4j.queries import RELEASE_OUTDATED_KEYS_QUERY
+
 logger = logging.getLogger("kryptodb.infrastructure.neo4j.schema")
 
 COMMUNITY_CONSTRAINTS = [
@@ -15,6 +17,10 @@ COMMUNITY_CONSTRAINTS = [
     """
     CREATE CONSTRAINT entity_tenant_norm_name_unique IF NOT EXISTS
     FOR (n:Entity) REQUIRE (n.tenant_id, n.norm_name) IS UNIQUE
+    """,
+    """
+    CREATE CONSTRAINT entity_alias_unique IF NOT EXISTS
+    FOR (n:EntityAlias) REQUIRE (n.tenant_id, n.scope, n.key) IS UNIQUE
     """,
     """
     CREATE CONSTRAINT event_id_unique IF NOT EXISTS
@@ -125,6 +131,13 @@ def ensure_schema(driver: Any, dimensions: int = 384) -> Dict[str, Any]:
         report["enterprise_rel_constraints"] = ent_ok
     except Exception as exc:
         logger.info("Enterprise constraint check skipped: %s", exc)
+
+    try:
+        with driver.session() as session:
+            session.run(RELEASE_OUTDATED_KEYS_QUERY).consume()
+    except Exception as exc:
+        report["errors"].append(f"outdated_keys: {exc}")
+        logger.warning("Could not release the keys of outdated facts: %s", exc)
 
     # 3. Fulltext Indexes
     ft_ok = True

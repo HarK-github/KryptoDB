@@ -54,7 +54,7 @@ async def search_memory(
 
 
 @router.post("/write", response_model=MemoryRecord)
-async def write_fact(
+def write_fact(
     req: WriteFactRequest,
     context: RequestContext = Depends(require_context),
 ):
@@ -64,17 +64,20 @@ async def write_fact(
         target_scopes=[req.scope],
         audit_ledger=audit_ledger,
     )
-    record = memory_service.write_fact(
-        subject=req.subject,
-        predicate=req.predicate,
-        obj=req.object,
-        description=req.description,
-        scope=req.scope,
-        tenant_id=context.tenant_id,
-        confidence=req.confidence,
-        source_agent_id=context.agent_id,
-        dataset_id=req.dataset_id,
-    )
+    try:
+        record = memory_service.write_fact(
+            subject=req.subject,
+            predicate=req.predicate,
+            obj=req.object,
+            description=req.description,
+            scope=req.scope,
+            tenant_id=context.tenant_id,
+            confidence=req.confidence,
+            source_agent_id=context.agent_id,
+            dataset_id=req.dataset_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     audit_ledger.append(
         actor=context.agent_id,
         action="memory:write",
@@ -87,7 +90,7 @@ async def write_fact(
 
 
 @router.delete("/revoke/{fact_id}")
-async def revoke_fact(
+def revoke_fact(
     fact_id: str,
     context: RequestContext = Depends(require_context),
 ):

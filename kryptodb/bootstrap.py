@@ -53,24 +53,19 @@ def start_runtime(connect_retries: int = 15) -> RuntimeServices:
 
 def wire_services(storage_mode: str) -> RuntimeServices:
     """Sole composition root: wires all concrete adapters into the service singletons."""
+    from kryptodb.core.embeddings.embedder import default_embedder
     from kryptodb.core.memory.memory_service import memory_service
     from kryptodb.core.retrieval.hybrid_search import configure_hybrid_search, hybrid_search_engine
-    from kryptodb.core.retrieval.ranking import path_reranker
     from kryptodb.core.retrieval.service import configure_retrieval_queries, retrieval_service
     from kryptodb.core.retrieval.traversal import configure_traversal
-    from kryptodb.infrastructure.embeddings.sentence_transformer import (
-        CrossEncoderReranker,
-        LocalSentenceEmbedder,
-    )
     from kryptodb.infrastructure.neo4j import queries as _q
 
-    allow_ml_fallback = os.getenv("KRYPTODB_USE_REAL_EMBEDDINGS", "0") != "1"
-    embedder = LocalSentenceEmbedder(allow_fallback=allow_ml_fallback)
-    reranker = CrossEncoderReranker(allow_fallback=allow_ml_fallback)
+    embedder: Any = default_embedder  # hashes: search then matches words only
+    if os.getenv("KRYPTODB_USE_REAL_EMBEDDINGS", "0") == "1":
+        from kryptodb.infrastructure.embeddings import LocalSentenceEmbedder
+
+        embedder = LocalSentenceEmbedder()
     hybrid_search_engine.embedder = embedder
-    if not reranker._use_fallback and reranker._model is not None:
-        path_reranker._cross_encoder = reranker._model
-        path_reranker._use_fallback = False
 
     # Inject Cypher query strings into core/ modules (zero infrastructure imports in core/ at module level)
     configure_hybrid_search(
@@ -90,21 +85,30 @@ def wire_services(storage_mode: str) -> RuntimeServices:
 
     if storage_mode == "encrypted":
         return _wire_encrypted_stack(memory_service, retrieval_service, embedder)
-    return _wire_plaintext_stack(memory_service, retrieval_service)
+    return _wire_plaintext_stack(memory_service, retrieval_service, embedder)
 
 
-def _wire_plaintext_stack(memory_service: Any, retrieval_service: Any) -> RuntimeServices:
+def _active_llm() -> Any:
+    """The model chosen for chat, looked up on each use because it can be switched at runtime."""
+    from kryptodb.interfaces.http.routes.chat import get_active_llm
+
+    return get_active_llm()
+
+
+def _wire_plaintext_stack(memory_service: Any, retrieval_service: Any, embedder: Any) -> RuntimeServices:
     """Wire Neo4jMemoryStore + PlaintextNeo4jRetriever into the service singletons."""
     from kryptodb.core.memory.entity_resolution import EntityResolver
     from kryptodb.core.memory.entity_summarizer import EntitySummarizer
+    from kryptodb.core.memory.name_judge import LLMNameJudge
     from kryptodb.core.retrieval.hybrid_search import hybrid_search_engine
     from kryptodb.core.retrieval.ranking import path_reranker
     from kryptodb.core.retrieval.traversal import multihop_traverser
+    from kryptodb.infrastructure.neo4j.entity_names import Neo4jEntityNames
     from kryptodb.infrastructure.neo4j.plaintext_retriever import PlaintextNeo4jRetriever
     from kryptodb.infrastructure.neo4j.queries import RETROSPECTIVE_FACTS_QUERY
     from kryptodb.infrastructure.neo4j.store import Neo4jMemoryStore
 
-    store = Neo4jMemoryStore(client=neo4j_client)
+    store = Neo4jMemoryStore(client=neo4j_client, embedder=embedder)
     multihop_traverser.client = neo4j_client
     retriever = PlaintextNeo4jRetriever(
         hybrid_engine=hybrid_search_engine,
@@ -114,7 +118,9 @@ def _wire_plaintext_stack(memory_service: Any, retrieval_service: Any) -> Runtim
         retrospective_query=RETROSPECTIVE_FACTS_QUERY,
     )
     summarizer = EntitySummarizer(storage_mode="plaintext")
-    resolver = EntityResolver()
+    names = Neo4jEntityNames(neo4j_client)
+    retriever.names = names
+    resolver = EntityResolver(store=store, names=names, judge=LLMNameJudge(_active_llm), embedder=embedder)
 
     memory_service.configure(
         store=store,
@@ -170,18 +176,20 @@ def _wire_encrypted_stack(memory_service: Any, retrieval_service: Any, embedder:
     scanner = PlaintextAuditScanner(client=neo4j_client)
 
     # Wire services: use enc_retrieval's Retriever-protocol search() method
-    from kryptodb.core.memory.entity_resolution import EntityResolver
     summarizer = EntitySummarizer(cipher=EnvelopeCipher(key_provider), storage_mode="encrypted")
-    resolver = EntityResolver()
+    memory_service.entity_resolver = None  # names are encrypted, so similar ones cannot be found
     memory_service.configure(
         store=enc_store,
         client=neo4j_client,
         entity_summarizer=summarizer,
-        entity_resolver=resolver,
     )
     retrieval_service.client = neo4j_client
     retrieval_service.retriever = enc_retrieval  # enc_retrieval.search() conforms to Retriever
 
+    logger.warning(
+        "Encrypted storage is experimental: listing facts, searching or revoking across several scopes, "
+        "episodic events and forget-user are incomplete. Use plaintext mode for anything that matters."
+    )
     logger.info("KryptoDB encrypted storage mode active (kid=%s)", key_provider.bundle.current_kid)
     return RuntimeServices(
         storage_mode="encrypted",

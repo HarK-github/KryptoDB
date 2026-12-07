@@ -27,6 +27,7 @@ from kryptodb.core.episodic.events import record_event as core_record_event
 from kryptodb.core.identity import authenticator, policy_engine, session_manager
 from kryptodb.core.identity.policy import PolicyDeniedError, searchable_scopes
 from kryptodb.core.memory.memory_service import memory_service
+from kryptodb.core.memory.write_policy import ApprovalRequiredError
 from kryptodb.core.retrieval.service import retrieval_service
 from kryptodb.infrastructure.audit_ledger import audit_ledger
 
@@ -89,8 +90,17 @@ def propose_memory(
     source_event_id: Optional[str] = None,
     quote_substring: Optional[str] = None,
     session_id: Optional[str] = None,
+    conversation: Optional[str] = None,
+    replaces: Optional[str] = None,
+    approved: bool = False,
 ) -> str:
-    """Proposes a new durable factual memory."""
+    """Proposes a new durable factual memory.
+
+    conversation: the messages around the fact, so that names in it can be matched to known entities.
+    replaces: id of a fact about the same subject that this one makes untrue.
+    approved: set it only after the person agreed to storing a health or identity fact.
+    If the reply has a "name_question", ask the user and pass the answer to answer_name_question.
+    """
     try:
         context = _get_mcp_context(session_id)
         policy_engine.authorize(context, "memory:write", target_scopes=[scope], audit_ledger=audit_ledger)
@@ -105,6 +115,9 @@ def propose_memory(
             source_event_id=source_event_id,
             quote_substring=quote_substring,
             session_id=session_id,
+            conversation=conversation,
+            replaces=replaces,
+            approved=approved,
         )
         audit_ledger.append(
             actor=context.agent_id,
@@ -123,7 +136,38 @@ def propose_memory(
             "scope": record.scope,
             "version": record.version,
             "previous_version_id": record.previous_version_id,
+            **({"name_question": record.metadata["name_question"]} if "name_question" in record.metadata else {}),
         }, indent=2)
+    except PolicyDeniedError as exc:
+        return json.dumps({"status": "denied", "message": str(exc)})
+    except ApprovalRequiredError as exc:
+        return json.dumps({"status": "approval_required", "message": str(exc)})
+    except Exception as exc:
+        return json.dumps({"status": "error", "message": str(exc)})
+
+
+@mcp.tool()
+def answer_name_question(
+    name: str,
+    options: List[str],
+    same_as: Optional[str] = None,
+    scope: str = "default",
+    session_id: Optional[str] = None,
+) -> str:
+    """Records the user's answer to a name_question: name is same_as, or none of the options if that is empty."""
+    try:
+        context = _get_mcp_context(session_id)
+        policy_engine.authorize(context, "memory:write", target_scopes=[scope], audit_ledger=audit_ledger)
+        result = memory_service.answer_name_question(name, options, same_as or None, context, scope=scope, session_id=session_id)
+        audit_ledger.append(
+            actor=context.agent_id,
+            action="mcp:answer_name_question",
+            tenant_id=context.tenant_id,
+            scope=scope,
+            outcome="allowed",
+            target_id=result.get("fact_id") or "names_separated",
+        )
+        return json.dumps({"status": "ok", **result}, indent=2)
     except PolicyDeniedError as exc:
         return json.dumps({"status": "denied", "message": str(exc)})
     except Exception as exc:

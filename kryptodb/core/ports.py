@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Sequence,
 from kryptodb.core.context import RequestContext
 
 if TYPE_CHECKING:
-    from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
+    from kryptodb.core.memory.models import MemoryRecord
 
 FactRecord = Any
 
@@ -31,6 +31,27 @@ class EntityRecord:
     created_at: datetime
     embedding: Optional[List[float]] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class KnownName:
+    """An entity with at least one current fact in a scope."""
+
+    name: str
+    similarity: Optional[float] = None  # cosine similarity to the name looked up, if it was embedded
+
+
+@dataclass(frozen=True)
+class NameLink:
+    """What a name stands for in one scope.
+
+    "own": the entity has this name. "strong": always means the entity. "weak": may mean it, which
+    depends on the context.
+    """
+
+    entity: str
+    kind: str
+    unchecked: bool = False  # similar names existed, but nothing could compare them yet
 
 
 @dataclass
@@ -140,22 +161,9 @@ class MemoryStore(Protocol):
     ) -> None:
         ...
 
-    def find_entity(self, name: str, context: RequestContext) -> Optional[EntityRecord]:
-        ...
-
     def traverse_2hop(
         self, seed_names: List[str], context: RequestContext, max_results: int = 25
     ) -> List[PathResult]:
-        ...
-
-    def search_entities(
-        self, query: str, context: RequestContext, limit: int = 20
-    ) -> List[EntityRecord]:
-        ...
-
-    def add_entity(
-        self, id: str, name: str, context: RequestContext, metadata: Optional[Dict[str, Any]] = None
-    ) -> EntityRecord:
         ...
 
     def revoke_by_user(self, user_id: str, context: RequestContext) -> int:
@@ -234,4 +242,46 @@ class Reranker(Protocol):
     def rerank(
         self, query: str, items: List[CandidateItem]
     ) -> List[Tuple[CandidateItem, float]]:
+        ...
+
+
+@runtime_checkable
+class EntityNameStore(Protocol):
+    """What names mean. Everything is kept per scope, so a name never leaks into another one."""
+
+    def links(self, names: Sequence[str], tenant_id: str, scope: str) -> List[NameLink]:
+        """What any of these spellings stands for, the first spelling first."""
+        ...
+
+    def known_names(
+        self, tenant_id: str, scope: str, now: datetime, vector: Optional[List[float]] = None
+    ) -> List[KnownName]:
+        ...
+
+    def claim(self, name: str, key: str, tenant_id: str, scope: str, now: datetime, unchecked: bool = False) -> str:
+        """Registers a new entity and returns its name, or that of the entity which already has the key."""
+        ...
+
+    def link(self, name: str, entity: str, kind: str, source: str, tenant_id: str, scope: str, now: datetime) -> None:
+        """Makes `name` stand for `entity`. A strong link replaces the others, a weak one only an "own" link."""
+        ...
+
+    def unlink(self, name: str, entity: str, tenant_id: str, scope: str) -> None:
+        ...
+
+    def move_facts(
+        self,
+        source: str,
+        target: str,
+        tenant_id: str,
+        scope: str,
+        now: datetime,
+        single_valued: Sequence[str],
+        written_as: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> int:
+        """Moves facts from one entity to another, in one transaction, and returns how many.
+
+        written_as limits it to facts that used that name, session_id to facts from that chat.
+        """
         ...

@@ -16,11 +16,9 @@ Locks in the fixes for the 7 observed failures in the session transcript:
 """
 
 import pytest
-from datetime import datetime, timezone
 from langchain_core.messages import HumanMessage, AIMessage
 
 from kryptodb.core.context import RequestContext
-from kryptodb.core.settings import settings
 from kryptodb.core.memory.turn_analysis import (
     TurnAnalysisResult,
     SegmentType,
@@ -29,13 +27,9 @@ from kryptodb.core.memory.turn_analysis import (
     EntityResolution,
     FakeTurnAnalyzer,
 )
-from kryptodb.core.memory.predicates import predicate_registry, Cardinality
 from tests.fakes import StubExtractionLLM
-from kryptodb.core.memory.entity_resolution import (
-    EntityResolver,
-    ResolutionResult,
-    normalize_entity_name,
-)
+from kryptodb.core.memory.entity_resolution import EntityResolver
+from kryptodb.core.memory.memory_service import MemoryService
 from tests.fakes import FakeMemoryStore
 from kryptodb.core.memory.write_policy import (
     validate_proposal,
@@ -54,11 +48,8 @@ from kryptodb.core.retrieval.memory_context import (
 from kryptodb.agent_runtime.langgraph.graph import (
     AgentState,
     create_intent_classifier_node,
-    create_recall_node,
     create_reasoning_node,
     create_extraction_node,
-    create_direct_write_node,
-    get_compiled_graph,
     extract_facts_from_messages,
 )
 
@@ -258,23 +249,25 @@ def test_05_assistant_sourced_fact_rejected():
 
 
 def test_06_unknown_entity_near_name_resolution():
-    """6. 'Harshi' does not resolve to 'Harshit'; returns candidates or not found, not auto-merge."""
+    """6. 'Harshi' does not silently become 'Harshit Kandpal'; the user is asked."""
+    from kryptodb.core.memory.name_judge import NameJudgement, Verdict
+    from tests.fakes import FakeEntityNames
+
     store = FakeMemoryStore()
-    ctx = RequestContext.create(tenant_id="tenant-test", agent_id="campus-bot")
-    store.add_entity("ent-1", "Harshit Kandpal", ctx)
+    ctx = RequestContext.create(tenant_id="tenant-test", agent_id="campus-bot", active_scopes=["default"])
+    offered = []
 
-    resolver = EntityResolver()
-    res = resolver.resolve("Harshi", ctx, store)
+    def unsure(name, fact, context, candidates):
+        offered.extend(c.name for c in candidates)
+        return NameJudgement(Verdict.UNSURE, possible=[c.name for c in candidates])
 
-    # Must NOT auto-merge to Harshit Kandpal
-    assert res.is_exact_merge is False
-    assert res.matched_entity is None
-    assert res.is_unknown_entity is True
+    service = MemoryService(store=store, entity_resolver=EntityResolver(store, FakeEntityNames(store), judge=unsure))
+    service.propose_memory("Harshit Kandpal", "LIVES_IN", "India", ctx)
+    saved = service.propose_memory("Harshi", "LIKES", "chess", ctx)
 
-    # Did you mean suggestion is provided
-    assert res.clarification_prompt == "Did you mean Harshit Kandpal?"
-    assert len(res.possible_candidates) > 0
-    assert res.possible_candidates[0][0].name == "Harshit Kandpal"
+    assert saved.subject == "Harshi"
+    assert offered == ["Harshit Kandpal"]
+    assert saved.metadata["name_question"]["text"] == "Is Harshi the same as Harshit Kandpal?"
 
 
 def test_07_person_with_no_stored_facts():

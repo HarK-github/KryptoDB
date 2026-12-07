@@ -30,7 +30,6 @@ from kryptodb.core.retrieval.service import retrieval_service
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 
 import os
-import sys
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -473,7 +472,6 @@ def run_benchmark() -> Dict[str, Any]:
 
     # Step 2.2: Verify actual Neo4j edge supersession state (not just LLM text)
     try:
-        from kryptodb.infrastructure.neo4j.client import neo4j_client
         rows, _, _ = neo4j_client.execute_query_with_retry(
             """
             MATCH (s:Entity)-[r:FACT {scope: $scope}]->(o:Entity)

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import pytest
 from unittest.mock import MagicMock
-from datetime import datetime, timezone
 
 from kryptodb.core.memory.models import MemoryStatus, MemoryRecord
 from kryptodb.core.memory.predicates import PredicateRegistry, Cardinality

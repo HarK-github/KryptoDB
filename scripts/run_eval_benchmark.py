@@ -5,7 +5,6 @@ Executes the gold benchmark query suite (tests/eval/queries.jsonl),
 evaluates metrics (Recall@10, Precision@10, nDCG@10, MRR, p50/p95 latency),
 and outputs the baseline report to tests/eval/baseline.json.
 """
-import os
 import sys
 import time
 import json

@@ -7,7 +7,7 @@ import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from kryptodb.core.retrieval.provenance import ProvenanceStep, format_citation
 
@@ -43,8 +43,7 @@ class PathReranker:
         if self._cross_encoder is not None:
             self._use_fallback = False
         else:
-            # No cross_encoder injected and none available — use lexical fallback.
-            # In production, inject a CrossEncoderReranker from infrastructure/embeddings.
+            # The default: shared words, raised by "similarity" for facts found by meaning (see rank_paths)
             self._use_fallback = True
 
     def compute_relevance_scores(self, query: str, candidate_texts: List[str]) -> List[float]:
@@ -130,12 +129,16 @@ class PathReranker:
             pre_score = mean_conf * rec_score
             annotated_paths.append({**p, "_pre_score": pre_score, "_rec_score": rec_score, "_mean_conf": mean_conf})
 
-        annotated_paths.sort(key=lambda x: x["_pre_score"], reverse=True)
+        # Facts found by meaning are always scored, however old they are
+        annotated_paths.sort(key=lambda x: ("similarity" in x, x["_pre_score"]), reverse=True)
         stage_a_candidates = annotated_paths[:30]
 
         # Stage B: Cross-encoder rerank
         summaries = [p["summary"] for p in stage_a_candidates]
-        rel_scores = self.compute_relevance_scores(query, summaries)
+        rel_scores = [
+            max(score, p.get("similarity", 0.0))
+            for score, p in zip(self.compute_relevance_scores(query, summaries), stage_a_candidates)
+        ]
 
         # Stage C: Optional LLM reranking (if enabled and function provided)
         if enable_llm_rerank and self.llm_rerank_fn:
@@ -169,6 +172,8 @@ class PathReranker:
                     scope=e.get("scope", "default"),
                     confidence=float(e.get("confidence", 1.0)),
                     status=e.get("status") or "active",
+                    valid_from=str(e["valid_from"]) if e.get("valid_from") else None,
+                    valid_until=str(e["valid_until"]) if e.get("valid_until") else None,
                 )
                 for e in path_edges
             ]

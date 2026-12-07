@@ -1,29 +1,29 @@
 :root {
   color-scheme: light;
-  --paper: #F6F5F1;
-  --background: #F6F5F1;
-  --foreground: #16181D;
-  --ink: #16181D;
-  --surface: #ECEAE3;
-  --card: #FBFBF8;
-  --card-foreground: #16181D;
-  --popover: #FBFBF8;
-  --popover-foreground: #16181D;
-  --sidebar: #EFECE4;
-  --sidebar-foreground: #2A2D34;
-  --primary: #1B4D5C;
-  --accent: #1B4D5C;
+  --paper: #EBEBE8;
+  --background: #EBEBE8;
+  --foreground: #18181B;
+  --ink: #18181B;
+  --surface: #E2E2DF;
+  --card: #F4F4F1;
+  --card-foreground: #18181B;
+  --popover: #F4F4F1;
+  --popover-foreground: #18181B;
+  --sidebar: #E5E5E2;
+  --sidebar-foreground: #18181B;
+  --primary: #0066FF;
+  --accent: #0066FF;
   --primary-foreground: #FFFFFF;
   --on-accent: #FFFFFF;
-  --secondary: #E6E3DA;
-  --secondary-foreground: #16181D;
-  --muted: #E6E3DA;
-  --muted-foreground: #52565E;
-  --destructive: #9E2A2B;
-  --border: rgba(22, 24, 29, 0.14);
-  --input: rgba(22, 24, 29, 0.20);
-  --ring: #1B4D5C;
-  --radius: 2px;
+  --secondary: #D4D4D8;
+  --secondary-foreground: #18181B;
+  --muted: #E2E2DF;
+  --muted-foreground: #626268;
+  --destructive: #B42318;
+  --border: #D4D4D8;
+  --input: #B8B8BC;
+  --ring: #0066FF;
+  --radius: 0px;
 }
 
 @import 'tailwindcss';
@@ -49,8 +49,9 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
-  --font-mono: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --font-sans: var(--font-inter), Inter, ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-playfair), "Playfair Display", Georgia, serif;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
 }
 
 * {
@@ -66,7 +67,7 @@ body {
   margin: 0;
   background: var(--background);
   color: var(--foreground);
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  font-family: var(--font-sans), Inter, ui-sans-serif, system-ui, sans-serif;
 }
 
 button,
@@ -88,27 +89,54 @@ button {
 
 .sidebar {
   width: 246px;
-  min-height: 100vh;
+  position: sticky;
+  top: 12px;
+  height: calc(100vh - 24px);
+  margin: 12px 0 12px 12px;
   padding: 22px 14px 15px;
-  border-right: 1px solid var(--border);
+  border: 1px solid rgba(22, 24, 29, 0.06);
+  border-radius: 14px;
   background: var(--surface);
+  box-shadow: inset 0 2px 10px rgba(22, 24, 29, 0.08), inset 0 0 0 1px rgba(22, 24, 29, 0.03);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
+  overflow-y: auto;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 0 10px 28px;
-  font-weight: 700;
-  font-size: 17px;
-  letter-spacing: -.03em;
+  justify-content: space-between;
+  padding: 2px 10px 22px;
 }
 
-.brand>span span {
-  color: var(--primary);
+.brand-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.brand-wordmark {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  font-size: 16px;
+  letter-spacing: -0.04em;
+  color: var(--ink);
+}
+
+.brand-wordmark em {
+  font-family: var(--font-serif), Georgia, serif;
+  font-weight: 400;
+  font-style: italic;
+}
+
+.brand-wordmark strong {
+  font-weight: 700;
+  color: var(--ink);
 }
 
 .brand-mark {
@@ -116,9 +144,9 @@ button {
   height: 28px;
   display: grid;
   place-items: center;
-  color: var(--ink);
-  background: linear-gradient(135deg, var(--primary), var(--accent));
-  border-radius: 8px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  color: var(--accent);
 }
 
 .workspace {
@@ -681,9 +709,7 @@ select {
   background: #8c73ee;
 }
 
-.scope-project-campus .scope-mark {
-  background: #6aabd0;
-}
+
 
 .scope-locked .scope-mark {
   background: #686c77;
@@ -1314,13 +1340,18 @@ select {
 
 .audit-row {
   display: grid;
-  grid-template-columns: 100px 125px 145px 1fr 120px;
+  grid-template-columns: 185px 115px 145px minmax(90px, 1fr) 90px;
   align-items: center;
   gap: 12px;
-  padding: 15px 18px;
+  padding: 13px 18px;
   border-bottom: 1px solid var(--surface);
   color: var(--muted-foreground);
   font-size: 10px;
+}
+
+.audit-row .scope-chip {
+  width: fit-content;
+  justify-self: start;
 }
 
 .audit-row:last-child {
@@ -1334,6 +1365,9 @@ select {
 
 .audit-time {
   color: #656a77;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .audit-agent {
@@ -2916,6 +2950,248 @@ h1 {
 
 
 .graph-canvas { position: relative; min-height: 540px; height: 100%; background: #F2F0E8; }
+
+/* Warm industrial product workspace: keep the application surfaces on the same system as the landing page. */
+.app-shell {
+  background: #FAF9F6;
+  color: var(--foreground);
+}
+
+.app-shell .main-area {
+  padding: 12px 16px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.app-shell .topbar {
+  border: none;
+  border-radius: 0;
+  padding: 0 20px;
+  box-shadow: none;
+}
+
+.app-shell .view-content {
+  padding: 6px 0 16px;
+  width: 100%;
+  max-width: 1440px;
+  margin: 0 auto;
+}
+
+.app-shell .graph-wrap,
+.app-shell .panel,
+.app-shell .infra-card,
+.app-shell .inspector,
+.app-shell .modal-card,
+.app-shell .cmd-palette,
+.app-shell .command-palette,
+.app-shell .benchmark-card,
+.app-shell .live-agents-panel {
+  border-radius: 12px;
+  border: 1px solid rgba(22, 24, 29, 0.07);
+  box-shadow: 0 2px 10px rgba(22, 24, 29, 0.04);
+}
+
+.app-shell input:not([type="range"]),
+.app-shell textarea,
+.app-shell select,
+.app-shell .graph-search-input-wrap,
+.app-shell .global-search {
+  border: 1px solid rgba(22, 24, 29, 0.08);
+  border-radius: 8px;
+  box-shadow: inset 0 1px 4px rgba(22, 24, 29, 0.08);
+  background: var(--card);
+  color: var(--ink);
+}
+
+.app-shell input:not([type="range"])::placeholder,
+.app-shell textarea::placeholder,
+.app-shell .graph-search-input-wrap input::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+.app-shell .graph-search-input-wrap input {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  color: var(--ink);
+}
+
+.app-shell input:not([type="range"]):focus,
+.app-shell textarea:focus,
+.app-shell .graph-search-input-wrap:focus-within {
+  outline: none;
+  border-color: rgba(27, 77, 92, 0.35);
+  box-shadow: inset 0 1px 4px rgba(22, 24, 29, 0.08), 0 0 0 2px rgba(27, 77, 92, 0.1);
+}
+
+.app-shell .global-search {
+  border: none !important;
+  border-radius: 8px;
+  box-shadow: none !important;
+  background: var(--card);
+  color: var(--ink);
+}
+
+.app-shell .global-search:hover {
+  border: none !important;
+  box-shadow: none !important;
+}
+
+.app-shell .stats-strip strong {
+  white-space: nowrap;
+}
+
+.app-shell .chat-context-bar,
+.app-shell .chat-selectors,
+.app-shell .chat-modal-controls,
+.activity-header-toolbar {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-shell button:not(.global-search):not(.sidebar nav button):not(.sidebar-bottom > button),
+.app-shell .workspace button,
+.app-shell .ui-button,
+.app-shell .query-bar button {
+  border: 1px solid rgba(22, 24, 29, 0.07);
+  border-radius: 8px;
+  box-shadow: 0 2px 5px rgba(22, 24, 29, 0.09), 0 1px 1px rgba(22, 24, 29, 0.05);
+  transition: transform 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+}
+
+.app-shell button:not(.global-search):not(.sidebar nav button):not(.sidebar-bottom > button):hover,
+.app-shell .workspace button:hover,
+.app-shell .ui-button:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 5px 12px rgba(22, 24, 29, 0.14), 0 2px 4px rgba(22, 24, 29, 0.06);
+}
+
+.app-shell button:not(.global-search):not(.sidebar nav button):not(.sidebar-bottom > button):active,
+.app-shell .ui-button:active {
+  transform: translateY(0);
+  box-shadow: 0 1px 3px rgba(22, 24, 29, 0.1);
+}
+
+.app-shell .audit-panel,
+.app-shell .attribution-drawer-body,
+.app-shell .live-agents-grid {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.app-shell .kbd {
+  border-radius: 6px;
+}
+
+.app-shell .sidebar {
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.app-shell .topbar,
+.app-shell .main-area {
+  background: #FAF9F6;
+}
+
+.app-shell .graph-wrap,
+.app-shell .panel,
+.app-shell .infra-card,
+.app-shell .inspector,
+.app-shell .global-search,
+.app-shell .ui-button,
+.app-shell .workspace button {
+  border-color: var(--border);
+  background-color: var(--card);
+  color: var(--foreground);
+}
+
+.app-shell .ui-button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--primary-foreground);
+}
+
+.app-shell .nav-label,
+.app-shell .eyebrow {
+  color: var(--muted-foreground);
+  font-family: var(--font-sans), sans-serif;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .2em;
+}
+
+.app-shell .sidebar nav button,
+.app-shell .sidebar-bottom > button {
+  border: none;
+  border-radius: 8px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--muted-foreground);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.app-shell .sidebar nav button:hover,
+.app-shell .sidebar-bottom > button:hover {
+  background: rgba(250, 249, 246, 0.7);
+  color: var(--ink);
+  transform: none;
+  box-shadow: none;
+}
+
+.app-shell .sidebar nav button.active {
+  background: #FAF9F6;
+  color: var(--ink);
+  font-weight: 600;
+  margin-right: -14px;
+  width: calc(100% + 14px);
+  padding-right: 24px;
+  border-radius: 8px 0 0 8px;
+  box-shadow: none;
+}
+
+.app-shell .graph-wrap,
+.app-shell .graph-canvas {
+  background: var(--background);
+}
+
+.app-shell .inspector {
+  box-shadow: 0 4px 20px rgba(24, 24, 27, .08);
+}
+
+.app-shell .graph-snapshot-state {
+  position: absolute;
+  z-index: 3;
+  inset: 38px 0 42px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  pointer-events: none;
+  color: var(--muted-foreground);
+  text-align: center;
+  font: 600 11px/1.6 var(--font-mono), monospace;
+  letter-spacing: .06em;
+}
+
+.app-shell .graph-snapshot-state::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: min(440px, 100%);
+  min-height: 50px;
+  border: 1px solid var(--border);
+  background: rgba(235, 235, 232, .92);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell *,
+  .app-shell *::before,
+  .app-shell *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+}
 
 .nav-item.active, .sidebar-item.active {
   background: var(--card) !important;

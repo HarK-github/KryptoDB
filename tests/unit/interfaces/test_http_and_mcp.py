@@ -5,8 +5,7 @@ os.environ["KRYPTODB_ADMIN_API_KEY"] = "test-admin-key"
 os.environ["KRYPTODB_API_KEY"] = "test-admin-key"
 
 import json
-import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from kryptodb.daemon.app import app

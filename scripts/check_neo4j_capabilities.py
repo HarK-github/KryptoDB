@@ -5,7 +5,6 @@ Checks Neo4j version, edition, and verifies whether relationship vector indexes
 (fact_vector_index) can be created and queried on relationships in this Neo4j instance.
 """
 import os
-import sys
 import json
 from neo4j import GraphDatabase
 

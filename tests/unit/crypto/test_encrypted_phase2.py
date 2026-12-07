@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from kryptodb.core.context import RequestContext
-from kryptodb.core.memory.models import MemoryRecord, MemoryStatus
+from kryptodb.core.memory.models import MemoryRecord
 from kryptodb.infrastructure.crypto import DecryptionKeyError, LocalKeyFileProvider, generate_key_file
 from kryptodb.infrastructure.crypto.ram_vector_index import RAMVectorIndex
 from kryptodb.infrastructure.neo4j.encrypted_queries import (

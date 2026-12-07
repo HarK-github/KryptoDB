@@ -51,7 +51,8 @@ def ensure_default_test_api_keys():
 def memory_daemon(monkeypatch):
     """Stands in for the daemon behind the agent's HTTP memory tools; records every request.
 
-    Facts live in `.facts` (search-hit edges). Set `.fail_with` to an HTTP status to make writes fail.
+    Facts live in `.facts` (search-hit edges). Set `.fail_with` to an HTTP status to make writes fail,
+    `.name_question` to return one with every saved fact.
     """
     from types import SimpleNamespace
 
@@ -59,7 +60,7 @@ def memory_daemon(monkeypatch):
 
     from kryptodb.agent_runtime.langgraph import graph as agent_graph
 
-    daemon = SimpleNamespace(requests=[], facts=[], fail_with=None)
+    daemon = SimpleNamespace(requests=[], facts=[], fail_with=None, name_question=None)
 
     def respond(method, url, headers=None, json=None, timeout=None):
         path = httpx.URL(url).path
@@ -69,7 +70,12 @@ def memory_daemon(monkeypatch):
         if daemon.fail_with:
             return httpx.Response(daemon.fail_with, json={"detail": "refused"})
         if path == "/v1/memory/propose":
-            return httpx.Response(200, json={**json, "id": f"fact-{len(daemon.requests)}", "status": "active"})
+            metadata = {"name_question": daemon.name_question} if daemon.name_question else {}
+            return httpx.Response(
+                200, json={**json, "id": f"fact-{len(daemon.requests)}", "status": "active", "metadata": metadata}
+            )
+        if path == "/v1/memory/names":
+            return httpx.Response(200, json={"name": json["name"], "same_as": json["same_as"], "fact_id": "fact-alias"})
         if method == "DELETE":
             return httpx.Response(200, json={"status": "forgotten", "id": path.rsplit("/", 1)[1]})
         return httpx.Response(404, json={"detail": "Not Found"})
@@ -77,3 +83,22 @@ def memory_daemon(monkeypatch):
     monkeypatch.setattr(agent_graph.httpx, "post", lambda url, **kw: respond("POST", url, **kw))
     monkeypatch.setattr(agent_graph.httpx, "delete", lambda url, **kw: respond("DELETE", url, **kw))
     return daemon
+
+
+@pytest.fixture(scope="session")
+def live_neo4j():
+    """Skips when no Neo4j is listening, or fails if KRYPTODB_REQUIRE_LIVE_TESTS=1 (as in CI).
+
+    Only a closed port may skip; any later failure is a real one.
+    """
+    import socket
+    from urllib.parse import urlparse
+
+    address = urlparse(os.environ.get("NEO4J_URI", "bolt://localhost:7687"))
+    try:
+        socket.create_connection((address.hostname, address.port or 7687), timeout=2).close()
+    except OSError as exc:
+        message = f"Neo4j is not reachable: {exc}"
+        if os.environ.get("KRYPTODB_REQUIRE_LIVE_TESTS") == "1":
+            pytest.fail(message)
+        pytest.skip(message)

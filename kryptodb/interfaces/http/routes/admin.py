@@ -31,6 +31,8 @@ async def create_api_key(
     req: CreateApiKeyRequest,
     context: RequestContext = Depends(require_admin_context),
 ):
+    if not req.agent_id or not req.agent_id.strip():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="agent_id is required")
     raw_key = f"kdb-{secrets.token_urlsafe(32)}"
     record = authenticator.register_agent_key(
         api_key=raw_key,
@@ -64,7 +66,7 @@ async def create_api_key(
 @router.get("/agents")
 async def list_agents(context: RequestContext = Depends(require_context)):
     authorize_or_403(context, "memory:read", audit_ledger=audit_ledger)
-    tenant_filter = None if context.is_system else context.tenant_id
+    tenant_filter = None if context.role == "admin" else context.tenant_id
     return authenticator.list_agents(tenant_id=tenant_filter)
 
 
@@ -91,8 +93,14 @@ async def update_agent_scopes(
 
 
 @router.get("/api-keys")
-async def list_api_keys(context: RequestContext = Depends(require_admin_context)):
-    return {"keys": authenticator.list_keys()}
+async def list_api_keys(
+    include_revoked: bool = False,
+    context: RequestContext = Depends(require_admin_context),
+):
+    all_keys = authenticator.list_keys()
+    if not include_revoked:
+        all_keys = [k for k in all_keys if k.get("status", "active") == "active"]
+    return {"keys": all_keys}
 
 
 @router.post("/api-keys/{key_id}/revoke")
@@ -115,5 +123,5 @@ async def revoke_api_key(
 @router.get("/audit")
 async def get_audit(context: RequestContext = Depends(require_context)):
     authorize_or_403(context, "memory:read", audit_ledger=audit_ledger)
-    tenant_filter = None if context.is_system else context.tenant_id
+    tenant_filter = None if context.role == "admin" else context.tenant_id
     return audit_ledger.list_recent(tenant_id=tenant_filter, limit=100)

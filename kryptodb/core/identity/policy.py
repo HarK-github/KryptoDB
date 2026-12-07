@@ -52,7 +52,8 @@ class PolicyEngine:
 
     @staticmethod
     def _effective_permissions(ctx: RequestContext) -> FrozenSet[str]:
-        if ctx.is_system or ctx.role == "admin":
+        # is_system only means "every scope in the tenant": keys with the "*" scope have it too
+        if ctx.role == "admin":
             return frozenset({"*"})
         if ctx.permissions:
             return ctx.permissions
@@ -101,13 +102,14 @@ class PolicyEngine:
             _deny(f"Action '{action}' is not permitted for role '{ctx.role}'")
 
         # 2. Tenant isolation check
-        if target_tenant and not ctx.is_system and target_tenant != ctx.tenant_id:
+        is_admin = ctx.role == "admin"
+        if target_tenant and not is_admin and target_tenant != ctx.tenant_id:
             _deny(f"Cross-tenant access to '{target_tenant}' is forbidden")
-        if target_tenant == "system" and not ctx.is_system:
+        if target_tenant == "system" and not is_admin:
             _deny("System tenant access requires admin credentials")
 
         # 3. Agent ownership check (for agent-scoped routes & chat threads)
-        if target_agent_id and not ctx.is_system and target_agent_id != ctx.agent_id:
+        if target_agent_id and not is_admin and target_agent_id != ctx.agent_id:
             _deny(f"Agent identity '{ctx.agent_id}' cannot act as '{target_agent_id}'")
 
         # 4. Scope intersection (fail-closed)

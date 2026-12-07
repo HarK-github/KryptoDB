@@ -42,6 +42,8 @@ def facts_from_search_hits(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "confidence": step["confidence"],
                 "status": status,
                 "description": step.get("description"),
+                "valid_from": step.get("valid_from"),
+                "valid_until": step.get("valid_until"),
                 "summary": triple if status == "active" else f"[{status}] {triple}",
                 "citation": f"scope:{step['scope']}, fact:{edge_id}",
             }
@@ -67,6 +69,20 @@ def describe_fact(fact: Dict[str, Any]) -> str:
         text = f"{fact.get('subject')} {str(fact.get('predicate', '')).replace('_', ' ').lower()} {obj}"
     status = fact.get("status", "active")
     return text if status == "active" else f"{text} ({status})"
+
+
+def describe_failures(events: List[Dict[str, Any]]) -> str:
+    """Tells the user what was not saved or removed; the reply was written before that was known."""
+    lines = []
+    for event in events:
+        if event["status"] in ("ERROR", "SCOPE_REQUIRED") and event["event_type"] == "MEMORY_COMMIT":
+            lines.append(f"Not saved: {describe_fact({**event, 'status': 'active'})}.")
+        elif event["status"] in ("ERROR", "AMBIGUOUS", "NOT_FOUND") and event["event_type"] == "MEMORY_REVOKE":
+            lines.append("Nothing was removed from memory: " + (
+                "several facts match." if event["status"] == "AMBIGUOUS" else
+                "no stored fact matches." if event["status"] == "NOT_FOUND" else "the request failed."
+            ))
+    return "\n".join(dict.fromkeys(lines))
 
 
 def split_by_relevance(question: str, facts: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -110,6 +126,8 @@ def find_retraction_targets(request: str, facts: List[Dict[str, Any]]) -> List[D
             continue
         subject, predicate, obj = (_words(fact.get(k)) for k in ("subject", "predicate", "object"))
         has_subject, has_predicate, has_object = (part.strip() and part in text for part in (subject, predicate, obj))
+        if fact.get("predicate") == "STORED_FACT":  # a note has only its text
+            has_subject, has_predicate = has_object, False
         if has_subject and has_object:
             both_ends.append(fact)
             if has_predicate:

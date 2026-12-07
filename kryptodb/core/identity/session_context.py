@@ -47,15 +47,4 @@ class SessionManager:
         self._sessions[sid] = ctx
         return ctx
 
-    def activate_scopes(self, session_id: str, scopes: List[str]) -> SessionContext:
-        ctx = self.get_or_create(session_id)
-        ctx.active_scopes.update(scopes)
-        return ctx
-
-    def deactivate_scopes(self, session_id: str, scopes: List[str]) -> SessionContext:
-        ctx = self.get_or_create(session_id)
-        for s in scopes:
-            ctx.active_scopes.discard(s)
-        return ctx
-
 session_manager = SessionManager()

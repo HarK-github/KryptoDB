@@ -1,4 +1,3 @@
-import pytest
 import sqlite3
 from langchain_core.messages import HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
@@ -51,7 +50,7 @@ def test_hitl_write_approval_approved(memory_daemon):
     assert res2["status"] == "written"
 
 
-def test_hitl_write_approval_rejected():
+def test_hitl_write_approval_rejected(memory_daemon):
     """
     Test Phase 7 Human-In-The-Loop gating on sensitive scope write (Rejected path).
     Graph pauses on interrupt, and halts write when approved=False is passed.

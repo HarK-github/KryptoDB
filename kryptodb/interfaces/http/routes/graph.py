@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from kryptodb.core.context import RequestContext
 from kryptodb.core.filters import FilterBuilder
@@ -22,6 +22,7 @@ router = APIRouter(prefix="/graph", tags=["Graph"])
 
 @router.get("/snapshot")
 async def get_graph_snapshot(
+    request: Request,
     agent_id: Optional[str] = Query(default=None),
     tenant_id: Optional[str] = Query(default=None),
     context: RequestContext = Depends(require_context),
@@ -42,21 +43,72 @@ async def get_graph_snapshot(
         role=context.role,
         permissions=context.permissions,
     )
+    # An admin who names no tenant sees all of them
+    all_tenants = context.role == "admin" and effective_tenant == "system"
     edge_filter, filter_params = FilterBuilder.build(
         ctx,
         alias="r",
-        system_mode=context.is_system and effective_tenant == "system",
+        all_tenants=all_tenants,
     )
 
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
 
+    storage_mode = getattr(request.app.state, "storage_mode", os.getenv("KRYPTODB_STORAGE_MODE", "plaintext")).lower()
+    is_encrypted_mode = storage_mode == "encrypted"
+    enc_store = getattr(request.app.state, "encrypted_store", None) if is_encrypted_mode else None
+
     try:
+        if is_encrypted_mode and enc_store is not None:
+            from kryptodb.infrastructure.neo4j.encrypted_queries import LIST_ALL_ACTIVE_ENCRYPTED_FACTS_QUERY
+            scopes_to_load = (
+                [s for s in os.getenv("KRYPTODB_ENCRYPTED_SCOPES", "default,research,engineering").split(",") if s.strip()]
+                if (context.is_system or "*" in context.active_scopes)
+                else sorted(context.active_scopes)
+            )
+            node_map: Dict[str, Dict[str, Any]] = {}
+            now_iso = ctx.now.isoformat()
+            for sc in scopes_to_load:
+                rows = enc_store._run_query(LIST_ALL_ACTIVE_ENCRYPTED_FACTS_QUERY, scope=sc, now=now_iso)
+                for row in rows:
+                    try:
+                        rec = enc_store._decrypt_edge(row["props"])
+                    except Exception:
+                        continue
+                    for ent_name in (rec.subject, rec.object):
+                        nid = f"ent:{sc}:{ent_name.casefold()}"
+                        if nid not in node_map:
+                            node_map[nid] = {
+                                "id": nid,
+                                "name": ent_name,
+                                "label": ent_name,
+                                "kind": "Entity",
+                                "type": "Entity",
+                                "tenant_id": effective_tenant,
+                                "embedding_status": "RAMVectorIndex (Encrypted)",
+                                "is_encrypted": True,
+                            }
+                    edges.append({
+                        "id": rec.id,
+                        "source": f"ent:{sc}:{rec.subject.casefold()}",
+                        "target": f"ent:{sc}:{rec.object.casefold()}",
+                        "predicate": rec.predicate,
+                        "description": rec.description,
+                        "scope": rec.scope,
+                        "confidence": rec.confidence,
+                        "status": rec.status.value if hasattr(rec.status, "value") else str(rec.status),
+                        "valid_from": rec.valid_from.isoformat() if rec.valid_from else None,
+                        "valid_until": rec.valid_until.isoformat() if rec.valid_until else None,
+                        "is_encrypted": True,
+                    })
+            nodes = list(node_map.values())
+            return {"nodes": nodes, "edges": edges}
+
         if neo4j_client.check_health():
-            query_tenant = None if (context.is_system and effective_tenant == "system") else effective_tenant
             res_nodes, _, _ = neo4j_client.execute_query_with_retry(
-                GRAPH_SNAPSHOT_NODES_QUERY,
-                tenant_id=query_tenant,
+                # Entities are listed only if one of their facts is visible, so names don't leak across scopes
+                GRAPH_SNAPSHOT_NODES_QUERY.replace("{filter_clause}", edge_filter),
+                **{**filter_params, "tenant_id": None if all_tenants else effective_tenant},
             )
             for record in res_nodes:
                 nodes.append({
@@ -80,6 +132,7 @@ async def get_graph_snapshot(
                     "id": record["id"],
                     "source": record["source"],
                     "target": record["target"],
+                    "tenant_id": record.get("tenant_id"),
                     "predicate": record["predicate"],
                     "description": record["description"],
                     "scope": record["scope"] or "default",

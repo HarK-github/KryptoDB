@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 
 class Cardinality(str, Enum):
     ONE = "ONE"    # Functional (1-to-1): e.g. LIVES_IN, PRIMARY_EMAIL (supersedes previous value)
     MANY = "MANY"  # Relational (1-to-N): e.g. MEMBER_OF, CONTRIBUTES_TO, HAS_SKILL, INTERACTION (coexists)
+
+
+# Two names for the same entity. Saving it links the names, removing it separates them again, so this is
+# the one predicate with a meaning to the code. Extraction sets it from FactItem.same_entity.
+ALSO_KNOWN_AS = "ALSO_KNOWN_AS"
 
 
 class PredicateRegistry:
@@ -64,6 +69,7 @@ class PredicateRegistry:
             "PROFICIENT_IN": Cardinality.MANY,
             "EXHIBITS": Cardinality.MANY,
             "STORED_FACT": Cardinality.MANY,
+            ALSO_KNOWN_AS: Cardinality.MANY,
 
             # Project, Architecture, and Technical Specification Predicates
             "LEAD_ARCHITECT": Cardinality.ONE,
@@ -74,7 +80,7 @@ class PredicateRegistry:
             "HOSTED_ON": Cardinality.ONE,
             "RUNS_ON": Cardinality.ONE,
             "RUNS": Cardinality.ONE,
-            "USES": Cardinality.ONE,
+            "USES": Cardinality.MANY,
             "DATABASE_ENGINE": Cardinality.ONE,
             "DATABASE": Cardinality.ONE,
             "CODENAME": Cardinality.ONE,
@@ -162,6 +168,10 @@ class PredicateRegistry:
         """Returns Cardinality.ONE or Cardinality.MANY (defaults to MANY if unknown)."""
         norm = self.normalize(predicate)
         return self._cardinality.get(norm, Cardinality.MANY)
+
+    def single_valued(self) -> List[str]:
+        """Predicates for which a new value replaces the old one."""
+        return sorted(name for name, cardinality in self._cardinality.items() if cardinality == Cardinality.ONE)
 
     def get_inverse(self, predicate: str) -> Optional[str]:
         """Returns the inverse predicate if known."""

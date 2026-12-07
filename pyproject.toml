@@ -4,8 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kryptodb"
-version = "0.1.0"
-description = "A trust-brokered, temporally-aware, partition-encrypted memory substrate for multi-agent systems."
+version = "0.3.0"
+description = "Graph memory for multi-agent systems on Neo4j, served over REST and MCP."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
 dependencies = [
     "fastapi",
     "uvicorn",
@@ -13,8 +16,6 @@ dependencies = [
     "redis",
     "pydantic",
     "pydantic-settings",
-    "pytest",
-    "pytest-asyncio",
     "httpx",
     "cryptography",
     "langchain-core",
@@ -31,8 +32,25 @@ dependencies = [
 
 [project.optional-dependencies]
 embeddings = [
-    "sentence-transformers"
+    "sentence-transformers",
+    "torch",  # listed only so that the CPU source below applies to it
 ]
+
+[dependency-groups]
+dev = [
+    "import-linter",
+    "pytest",
+    "pytest-asyncio",
+]
+
+# CPU build: the default Linux one pulls in several GB of CUDA packages
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.setuptools.packages.find]
 include = ["kryptodb*"]

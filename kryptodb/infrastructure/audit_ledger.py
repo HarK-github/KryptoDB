@@ -65,6 +65,7 @@ class AuditLedger:
         scope: str = "default",
         outcome: str = "allowed",
         target_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ts = datetime.now(timezone.utc).isoformat()
         with self._lock:
@@ -80,7 +81,7 @@ class AuditLedger:
                     "tenant_id": tenant_id,
                     "scope": scope,
                     "outcome": outcome,
-                    "target_id": target_id or "",
+                    "target_id": target_id or (str(metadata.get("reason", "")) if isinstance(metadata, dict) else ""),
                 }
                 entry_hash = self._compute_hash(payload, prev_hash)
                 conn.execute(
@@ -89,7 +90,7 @@ class AuditLedger:
                         timestamp, actor, action, tenant_id, scope, outcome, target_id, prev_hash, entry_hash
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ts, actor, action, tenant_id, scope, outcome, target_id or "", prev_hash, entry_hash),
+                    (ts, actor, action, tenant_id, scope, outcome, payload["target_id"], prev_hash, entry_hash),
                 )
                 conn.commit()
                 return {**payload, "prev_hash": prev_hash, "entry_hash": entry_hash}

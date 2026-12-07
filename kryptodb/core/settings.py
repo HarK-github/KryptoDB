@@ -34,7 +34,15 @@ class MemorySettings(BaseModel):
     )
     max_recent_turns: int = Field(
         default=int(os.getenv("KRYPTODB_MAX_RECENT_TURNS", "5")),
-        description="Number of conversation turns supplied for pronoun and coreference resolution.",
+        description="Number of recent turns (a user message and its replies) the agent sees besides the current message.",
+    )
+    max_recent_chars: int = Field(
+        default=int(os.getenv("KRYPTODB_MAX_RECENT_CHARS", "8000")),
+        description="Upper limit on the combined length of those recent turns.",
+    )
+    timezone: str = Field(
+        default=os.getenv("KRYPTODB_TIMEZONE", "").strip(),
+        description="IANA timezone for words like 'yesterday' (e.g. Asia/Kolkata). Empty uses the server's own.",
     )
 
     # Grounding & Integrity Checks

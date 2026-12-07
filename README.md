@@ -10,7 +10,6 @@
     <img src="https://img.shields.io/badge/Next.js-16.3-black?logo=next.js&logoColor=white" alt="Next.js">
     <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" alt="React 19">
     <img src="https://img.shields.io/badge/WebGL-Sigma.js-FF6600" alt="Sigma.js">
-    <img src="https://img.shields.io/badge/Tests-225%20Passing-brightgreen" alt="Tests: 225 Passing">
     <img src="https://img.shields.io/badge/Strict%20Eval-5%2F5%20Passed-brightgreen" alt="Strict Eval: 5/5 Passed">
     <img src="https://img.shields.io/badge/License-MIT-purple" alt="License: MIT">
   </p>
@@ -36,7 +35,7 @@ KryptoDB exposes its graph memory substrate through unified **Model Context Prot
 * **Graph & Vector Engine:** Neo4j 5.x (Native Vector Indexing on Entities & Relationships, Lucene Fulltext, Cypher Traversal)
 * **Embeddings & Reranking:** SentenceTransformers (`all-MiniLM-L6-v2`, 384 dimensions), Cross-Encoder (`ms-marco-MiniLM-L-6-v2`), Reciprocal Rank Fusion ($k=60$)
 * **Agent Runtime & Storage:** LangGraph State Machine, SQLite Checkpointer, Redis 7.x, Human-In-The-Loop (HITL) Write Gating
-* **LLM Engine & Transport:** Google Gemini 2.5 (`gemini-2.5-flash-lite`), LangChain Google GenAI, Deterministic Offline Mock Engine, Real-Time WebSocket Streaming (`/chat/{thread_id}/stream`)
+* **LLM Engine & Transport:** Google Gemini 3.5 (`gemini-3.5-flash-lite`), LangChain Google GenAI, Deterministic Offline Mock Engine, Real-Time WebSocket Streaming (`/chat/{thread_id}/stream`)
 * **Frontend Web Dashboard:** Next.js 16 (Turbopack), React 19, TypeScript, Tailwind CSS, Sigma.js WebGL, Graphology
 * **Architecture Verification:** `import-linter` (strictly enforcing layered boundary constraints)
 
@@ -104,8 +103,8 @@ flowchart TD
 4. **Hybrid Reciprocal Rank Fusion (RRF):** Dense cosine similarity and BM25 keyword matching are combined via rank reciprocal scoring. Candidate entities are fused using rank reciprocal scoring ($k=60$) to eliminate scale distortions:
    $$\text{RRF}(d) = \sum_{m \in \{\text{vector}, \text{bm25}\}} \frac{1}{60 + \text{rank}_m(d)}$$
 5. **Stratified 2-Hop Cypher Traversal:** Seed entities trigger bidirectional relationship discovery with cycle suppression ($s \ne t \land s \ne \text{mid} \land \text{mid} \ne t$) and hub degree suppression ($\le 50$), ensuring direct facts do not starve associative multi-hop insights.
-6. **Scale-Harmonized Composite Scoring:** Candidate paths are reranked using a normalized cross-encoder ($[0, 1]$), mean path confidence, exponential recency decay, and a single controlled hop penalty:
-   $$\text{FinalScore}(P) = w_{\text{rel}} \cdot S_{\text{cross\_encoder}} + w_{\text{conf}} \cdot \overline{C}(P) + w_{\text{rec}} \cdot \text{Recency}(P) - \lambda_{\text{hop}} \cdot (\text{hops} - 1)$$
+6. **Scale-Harmonized Composite Scoring:** Candidate paths are reranked using relevance ($[0, 1]$: shared words or, with `KRYPTODB_USE_REAL_EMBEDDINGS=1`, similarity of meaning if higher), mean path confidence, exponential recency decay, and a single controlled hop penalty:
+   $$\text{FinalScore}(P) = w_{\text{rel}} \cdot S_{\text{relevance}} + w_{\text{conf}} \cdot \overline{C}(P) + w_{\text{rec}} \cdot \text{Recency}(P) - \lambda_{\text{hop}} \cdot (\text{hops} - 1)$$
 7. **Verifiable Provenance Chains:** Every returned memory contains causal hop steps: `(Source) -[Predicate]-> (Target)` with confidence weights and verifiable citation tags (`[Scope: ..., Edge: ...]`).
 8. **Write-Time Contradiction Engine:** Fact proposals evaluate against a `PredicateRegistry` enforcing cardinality:
    - **`ONE` (Functional):** Relations like `LIVES_IN`, `WORKS_FOR` (per ADR 0002), or `IS_CEO_OF`. A higher-confidence new fact supersedes existing active facts.
@@ -117,7 +116,7 @@ flowchart TD
 
 ## 📊 Benchmark & Evaluation Results
 
-KryptoDB is continuously evaluated against a 50-query gold standard benchmark suite (`tests/eval/queries.jsonl`) featuring complex multi-hop queries, synonyms, exact entities, conversation recall, superseded facts, negative queries, and tenant isolation:
+KryptoDB was evaluated against a 50-query gold standard benchmark suite (`tests/eval/queries.jsonl`) featuring complex multi-hop queries, synonyms, exact entities, conversation recall, superseded facts, negative queries, and tenant isolation:
 
 | Metric | Phase 0 Baseline | Final Benchmark | Status | Delta |
 | :--- | :--- | :--- | :--- | :--- |
@@ -139,9 +138,11 @@ Run the retrieval benchmark locally:
 PYTHONPATH=. uv run python scripts/run_eval_benchmark.py tests/eval/final_benchmark.json
 ```
 
+These figures come from a recorded run and were not re-measured for v0.3.
+
 ### Strict Autonomous Agent Evaluation (Meta-Llama 3.3 70B Instruct)
 
-KryptoDB is continuously verified against `scripts/eval_kryptodb_strict.py` validating stateful graph extraction, bi-temporal routing, and scale limits under realistic LLM completions with dynamic schema evolution:
+KryptoDB was verified against `scripts/eval_kryptodb_strict.py` validating stateful graph extraction, bi-temporal routing, and scale limits under realistic LLM completions with dynamic schema evolution:
 
 | Test | Objective | Status | Latency | Verification Invariant |
 | :--- | :--- | :---: | :---: | :--- |
@@ -168,7 +169,7 @@ KryptoDB includes a Next.js 16 and React 19 web application for administration, 
 * **Entity & Fact Inspector:** Inspect 384-dim embedding status, tenant boundary, cardinality, confidence, and perform single-click fact revocations (`DELETE /v1/memory/{id}`).
 * **Agents & Access Management:** Manage system agents, update allowed scopes, and mint/revoke Bearer API keys (`kdb-...`).
 * **Live Predicate Registry & Schema Rules:** View live cardinality definitions and schema representations.
-* **Evaluation Scorecard:** Live benchmark stats, pipeline latency spans, and tailing event log.
+* **Audit Log:** Filter the hash-chained audit ledger (agent keys see their own tenant), next to the figures of a recorded benchmark run.
 
 ---
 
@@ -178,7 +179,7 @@ KryptoDB includes a Next.js 16 and React 19 web application for administration, 
 * **Python:** 3.12+ (managed with [`uv`](https://docs.astral.sh/uv/))
 * **Node.js:** 20+ and `npm`
 * **Neo4j:** 5.x Community or Enterprise (default: `bolt://localhost:7687`)
-* **Redis:** 7.x (default: `redis://localhost:6379/0`)
+* **Docker:** runs Neo4j, or the complete stack. Redis is needed only by some tests and benchmarks.
 
 ### 2. Clone and Setup Environment
 
@@ -196,7 +197,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key, for example:
 ```ini
-LLM_MODEL=gemini-2.5-flash-lite
+LLM_MODEL=gemini-3.5-flash-lite
 GEMINI_API_KEY=your_gemini_api_key
 ```
 
@@ -223,13 +224,25 @@ npm run dev
 ```
 * Dashboard UI: `http://localhost:3000` (or `http://localhost:3000/playground`)
 
+Paste the admin key under **Agents & Access**, then create a key for each agent.
+
+### Or run everything in Docker
+
+With `KRYPTODB_ADMIN_API_KEY` and `NEO4J_PASSWORD` set in `.env`:
+```bash
+docker compose -f kryptodb-compose.yml up -d --build
+```
+The dashboard on port 3000 forwards API calls to the daemon. Data is kept in Docker volumes.
+
+> **Storage:** use plaintext mode. Encrypted mode is experimental: listing, multi-scope search and revoke, events and forget-user are incomplete.
+
 ### 5. Run Verification & Test Suites
 
 ```bash
 # 1. Verify clean architecture boundaries (contracts: 2 kept, 0 broken)
 uv run lint-imports
 
-# 2. Run complete test suite (197 passed, 0 failed)
+# 2. Run the test suite. Live tests skip without Neo4j unless KRYPTODB_REQUIRE_LIVE_TESTS=1
 uv run pytest
 
 # 3. Run 8-tier benchmark suite (T0-T7 latency, multi-hop, cardinality)
@@ -263,27 +276,26 @@ PYTHONPATH=. uv run python scripts/migrate_to_plaintext.py --live
 
 ## 📡 REST API Reference
 
-All requests accept standard headers:
-- `X-Tenant-ID`: Tenant identifier (defaults to `default`)
-- `X-Scopes`: Comma-separated scope list (defaults to `default`)
-- `Authorization: Bearer <key>`: Admin key or agent key
+Headers:
+- `X-Tenant-ID`: Tenant to act in. Only admin keys can choose one; agent keys always use their own.
+- `Authorization: Bearer <key>`: Required. The admin key, or an agent key, which fixes the tenant, role and scopes
 
 ### Unified `/v1` Memory Endpoints
 
 | Method | Endpoint | Description | Request Body / Parameters |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/v1/memory/propose` | Propose candidate fact with quote verification | `{"subject": "Alice", "predicate": "MANAGES", "target": "Bob", "scope": "default", "confidence": 0.95, "quotation": "..."}` |
+| `POST` | `/v1/memory/propose` | Propose candidate fact with quote verification | `{"subject": "Alice", "predicate": "MANAGES", "target": "Bob", "scope": "default", "confidence": 0.95, "quote_substring": "...", "source_event_id": "..."}` |
+| `POST` | `/v1/memory/names` | Answer a question about a name; `same_as: null` means none of the options | `{"name": "Bob", "options": ["Bob Smith"], "same_as": "Bob Smith", "scope": "default"}` |
 | `POST` | `/v1/memory/search` | GraphRAG search (RRF + 2-hop + rerank) | `{"query": "Who manages Bob?", "max_hops": 2, "top_k": 10, "scopes": ["default"]}` |
-| `GET` | `/v1/memory` | List memory facts with scope/status filter | Query params: `subject`, `predicate`, `target`, `status`, `limit` |
+| `GET` | `/v1/memory` | List active facts in the key's scopes, newest first | Query params: `limit` (1–500), `offset` |
 | `GET` | `/v1/memory/{id}` | Retrieve memory fact by ID | Path parameter: `id` |
-| `PATCH` | `/v1/memory/{id}` | Correct or supersede a memory fact | `{"predicate": "LIVES_IN", "target": "San Francisco", "confidence": 0.98}` |
+| `PATCH` | `/v1/memory/{id}` | Supersede a fact with a corrected value | `{"new_value": "San Francisco"}` |
 | `DELETE` | `/v1/memory/{id}` | Soft revoke / forget a memory fact | Path parameter: `id` |
 | `POST` | `/v1/events` | Record episodic conversation event | `{"role": "user", "content": "I like vegetarian meals", "session_id": "s1"}` |
 | `GET` | `/healthz` | Health check endpoint | Returns `{"status": "ok", "service": "kryptodb"}` |
 | `WebSocket` | `/chat/{thread_id}/stream` | Real-time chat streaming & memory events | Bi-directional streaming with token chunks, `fact_pills`, `committed`, and `pending_approval` |
-| `POST` | `/chat/{thread_id}/approve` | Human-in-the-loop (HITL) write approval | Approves pending sensitive memory proposal and resumes execution |
-| `POST` | `/chat/{thread_id}/reject` | Human-in-the-loop (HITL) write rejection | Rejects proposal, records hash in `RejectionStore`, and resumes execution |
-| `POST` | `/chat/{thread_id}/message` | Direct HTTP message ingress | `{"content": "Hello", "agent_id": "Agent-1"}` |
+| `POST` | `/agent/approve` | Approve or reject the write a thread is waiting on (admin keys only) | `{"thread_id": "t1", "approved": true}` |
+| `POST` | `/agent/chat` | Send a message without a WebSocket | `{"agent_id": "Agent-1", "message": "Hello", "thread_id": "t1"}` |
 
 ### Backward-Compatible Routes
 
@@ -303,8 +315,10 @@ KryptoDB provides a first-class FastMCP server for direct tool-use by LLM agents
 
 ### Available MCP Tools
 
-* **`propose_memory(subject, predicate, obj, description=None, scope="default", confidence=1.0, source_event_id=None, quote_substring=None, session_id=None)`**
-  Stores a fact. Validates the quote against the source event, enforces cardinality (`ONE` vs `MANY`), and resolves conflicts.
+* **`propose_memory(subject, predicate, obj, description=None, scope="default", confidence=1.0, source_event_id=None, quote_substring=None, session_id=None, conversation=None, replaces=None, approved=False)`**
+  Stores a fact. Validates the quote against the source event, enforces cardinality (`ONE` vs `MANY`), and resolves conflicts. `replaces` is the id of a fact that is no longer true. Passwords, keys and card numbers are refused; health and ID facts return `approval_required` until `approved` is set. The result can contain a `name_question` for the user.
+* **`answer_name_question(...)`**
+  Records the user's answer to a `name_question`.
 * **`query_memory(query, max_hops=2, top_k=5, requested_scope=None, session_id=None)`**
   Hybrid vector + BM25 search with cycle-safe 2-hop traversal. Returns provenance paths, citation tags, and fact ids.
 * **`list_memories(limit=20, offset=0, session_id=None)`**
@@ -370,7 +384,7 @@ Neo4j must be running; the daemon need not be. `--directory` matters because `.e
 kryptodb/
   interfaces/
     mcp/            # FastMCP server & tool definitions (thin adapter)
-    http/           # FastAPI routes (/v1, healthz), middleware, schemas
+    http/           # FastAPI routes (/v1, healthz), middleware
   core/
     context.py      # RequestContext (tenant, agent, role, scopes, permissions)
     filters.py      # FilterBuilder: the centralized choke point for all Cypher queries
@@ -378,18 +392,18 @@ kryptodb/
     ports.py        # Core Protocols: MemoryStore, Retriever, EventStore, Embedder, Reranker
     identity/       # PolicyEngine (RBAC & scope gating), Authenticator (fail-closed SQLite key store)
     memory/         # MemoryService, lifecycle state machine, conflict engine,
-                    # predicate registry, EntityResolver (AliasArbiter), EntitySummarizer, write policy
+                    # predicate registry, EntityResolver, name judge, EntitySummarizer, write policy
     retrieval/      # RetrievalService, hybrid search (RRF), cycle-safe traversal,
                     # ranking pipeline, query parsing, provenance attribution
     episodic/       # Episodic events and conversation summaries
     embeddings/     # Resilient embedder, versioning, failure queue
   infrastructure/
-    embeddings/     # Concrete LocalSentenceEmbedder & CrossEncoderReranker adapters
+    embeddings/     # LocalSentenceEmbedder (sentence-transformers adapter)
     neo4j/          # Client, schema (indexes), Cypher queries, Neo4jMemoryStore, PlaintextNeo4jRetriever, EncryptedStore/Retrieval
     redis/          # Redis client and cache
-    crypto/         # Keyring, AES-256-GCM envelope, HMAC blind indexing, RAMVectorIndex
+    crypto/         # Experimental encrypted mode: keyring, AES-256-GCM envelope, HMAC blind indexing, RAMVectorIndex
     audit_ledger.py # Tamper-evident SHA-256 append-only hash-chained audit ledger
-  workers/          # Background embedding retry worker & plaintext audit scanner
+  workers/          # Plaintext audit scanner (encrypted mode)
   agent_runtime/
     langgraph/      # LangGraph state graph and checkpointer (optional runtime adapter)
   daemon/           # FastAPI application factory (app.py)

@@ -1,7 +1,5 @@
 """Project Titan 4-Turn Stress Benchmark Evaluation Script."""
 
-import asyncio
-import json
 import uuid
 from dotenv import load_dotenv
 
@@ -77,7 +75,7 @@ def run_benchmark():
     graph = get_compiled_graph(llm=llm, checkpointer=checkpointer)
 
     print("=" * 80)
-    print(f"STARTING PROJECT TITAN 4-TURN EVALUATION BENCHMARK")
+    print("STARTING PROJECT TITAN 4-TURN EVALUATION BENCHMARK")
     print(f"Thread ID: {thread_id} | Agent: {agent_id} | Scope: {user_scope}")
     print("=" * 80)
 
