@@ -1,7 +1,12 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // Docker needs standalone output; Vercel's build step fails with it.
+  output: process.env.VERCEL ? undefined : "standalone",
+  // Without a hosted backend the Playground cannot work, so the landing page shows the demo video.
+  env: {
+    DEMO_VIDEO_ONLY: process.env.VERCEL && !process.env.NEXT_PUBLIC_KRYPTODB_URL ? "1" : "",
+  },
   allowedDevOrigins: ["127.0.0.1", "localhost"],
   async rewrites() {
     // BACKEND_URL is resolved by the Next.js container. The public URL may

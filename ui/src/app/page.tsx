@@ -6,6 +6,9 @@ import EarthGraph from "@/components/earth-graph"
 import "./landing.css"
 
 const githubUrl = "https://github.com/HarK-github/KryptoDB"
+const demoVideoUrl = "https://github.com/user-attachments/assets/6dc7dd7b-9795-4dc6-a76c-4cd5302b3ec6"
+const videoOnly = process.env.DEMO_VIDEO_ONLY === "1"
+const ctaHref = videoOnly ? "#demo" : "/playground"
 
 function Mark() {
   return <span className="brand-mark" aria-hidden="true"><Network size={18} strokeWidth={1.7} /></span>
@@ -36,7 +39,7 @@ export default function KryptoDBLanding() {
         <a href="#work" onClick={closeMenu}>Capabilities</a><a href="#approach" onClick={closeMenu}>Approach</a><a href="#journal" onClick={closeMenu}>Journal</a>
       </nav>
       <a className="logo" href="#top" aria-label="KryptoDB home"><Mark /><span className="logo-name"><em>Krypto</em><strong>DB</strong></span></a>
-      <a className="header-cta" href="/playground">Open playground <ArrowUpRight size={14} /></a>
+      <a className="header-cta" href={ctaHref}>{videoOnly ? "Watch demo" : "Open playground"} <ArrowUpRight size={14} /></a>
       <button className={`burger ${menuOpen ? "open" : ""}`} aria-label="Toggle navigation" aria-expanded={menuOpen} onClick={() => setMenuOpen(!menuOpen)}><i/><i/></button>
     </header>
 
@@ -47,7 +50,7 @@ export default function KryptoDBLanding() {
           <h1 id="hero-title"><span>Memory for</span><span className="hero-second"><i>agents.</i> <b>Grounded</b></span><span className="hero-third">in graph truth.</span></h1>
           <div className="hero-bottom">
             <p className="lede">A durable memory layer for multi-agent systems. Retrieve across connected facts, inspect every source, and keep context within its boundaries.</p>
-            <div className="hero-actions"><a className="start-button" href="/playground">Enter the playground <ArrowUpRight size={17} /></a><a className="text-link" href={githubUrl} target="_blank" rel="noreferrer">Explore the repository <ArrowUpRight size={14} /></a></div>
+            <div className="hero-actions"><a className="start-button" href={ctaHref}>{videoOnly ? "Watch the demo" : "Enter the playground"} <ArrowUpRight size={17} /></a><a className="text-link" href={githubUrl} target="_blank" rel="noreferrer">Explore the repository <ArrowUpRight size={14} /></a></div>
           </div>
           <div className="hero-readout"><span>01 — HYBRID RETRIEVAL</span><span>02 — ATTRIBUTED FACTS</span><span>03 — NEO4J GRAPH</span></div>
         </div>
@@ -61,9 +64,14 @@ export default function KryptoDBLanding() {
 
       <Ticker />
 
+      {videoOnly && <section className="demo-section" id="demo">
+        <div className="section-heading"><div><span className="eyebrow">RECORDED DEMO / 2 MIN</span><h2>See it <i>remember.</i></h2></div><p>A walkthrough of an earlier version of the agent and its memory graph. To run the current one, follow the <a href={githubUrl} target="_blank" rel="noreferrer">setup guide on GitHub</a>.</p></div>
+        <video src={demoVideoUrl} controls playsInline preload="metadata" aria-label="KryptoDB demo video" />
+      </section>}
+
       <section className="work-section" id="work">
         <div className="section-heading"><div><span className="eyebrow">THE SYSTEM / 01—03</span><h2>Infrastructure for <i>remembering.</i></h2></div><p>Useful context should be retrievable, inspectable, and governed at every step.</p></div>
-        <div className="project-list">{projects.map(({ number, title, detail, tag, art, icon: Icon }) => <a className="project-row" href="/playground" key={number}>
+        <div className="project-list">{projects.map(({ number, title, detail, tag, art, icon: Icon }) => <a className="project-row" href={ctaHref} key={number}>
           <span className="project-number">{number}</span><div className="project-title"><h3>{title}</h3><p>{detail}</p></div>
           <div className={`project-art ${art}`} aria-hidden="true"><div className="art-grid"/><Icon size={46} strokeWidth={1} /><span>{tag} / KDB</span></div>
           <span className="project-tag">{tag}</span><span className="project-view"><ArrowUpRight size={17}/></span>
@@ -73,7 +81,7 @@ export default function KryptoDBLanding() {
       <section className="approach-section" id="approach">
         <div className="approach-kicker"><span className="eyebrow">A DIFFERENT KIND OF CONTEXT</span><span>DESIGNED FOR SYSTEMS THAT NEED TO KNOW WHY.</span></div>
         <div className="approach-statement"><span>Not another</span><span>black box.</span><span className="approach-em">A memory with</span><span className="approach-em">a <i>paper trail.</i></span></div>
-        <div className="approach-bottom"><p>KryptoDB connects vector and full-text search to a traversable knowledge graph. Each result carries its provenance. Each operation respects scope.</p><a href="/playground" className="round-link" aria-label="Explore the playground"><ArrowUpRight size={21}/></a></div>
+        <div className="approach-bottom"><p>KryptoDB connects vector and full-text search to a traversable knowledge graph. Each result carries its provenance. Each operation respects scope.</p><a href={ctaHref} className="round-link" aria-label={videoOnly ? "Watch the demo" : "Explore the playground"}><ArrowUpRight size={21}/></a></div>
         <div className="approach-index"><span><ShieldCheck size={15}/> ACCESS CONTROL AT THE EDGE</span><span>01 / STORE</span><span>02 / RETRIEVE</span><span>03 / VERIFY</span></div>
       </section>
 
@@ -84,7 +92,7 @@ export default function KryptoDBLanding() {
     </main>
 
     <footer className="landing-footer">
-      <div className="footer-top"><span className="eyebrow">HAVE A SYSTEM THAT NEEDS A MEMORY?</span><a href="mailto:hello@kryptodb.dev">Let’s build <i>with context.</i><ArrowUpRight size={26}/></a><div className="footer-cta-row"><a href="/playground" className="start-button start-button-light">Open the playground <ArrowUpRight size={16}/></a><a href={githubUrl} target="_blank" rel="noreferrer" className="footer-github">VIEW SOURCE ON GITHUB <ArrowUpRight size={13}/></a></div></div>
+      <div className="footer-top"><span className="eyebrow">HAVE A SYSTEM THAT NEEDS A MEMORY?</span><a href="mailto:hello@kryptodb.dev">Let’s build <i>with context.</i><ArrowUpRight size={26}/></a><div className="footer-cta-row"><a href={ctaHref} className="start-button start-button-light">{videoOnly ? "Watch the demo" : "Open the playground"} <ArrowUpRight size={16}/></a><a href={githubUrl} target="_blank" rel="noreferrer" className="footer-github">VIEW SOURCE ON GITHUB <ArrowUpRight size={13}/></a></div></div>
       <div className="footer-watermark" aria-hidden="true">KRYPTODB</div>
       <div className="footer-bottom"><a className="footer-brand" href="#top"><Mark/><span><i>Krypto</i>DB</span></a><span className="footer-status"><i/> SYSTEM INTERFACE READY</span><span>© 2026 KRYPTODB / GRAPH MEMORY INFRASTRUCTURE</span><a href="#top">BACK TO TOP ↑</a></div>
     </footer>
