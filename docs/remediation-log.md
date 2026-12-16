@@ -138,6 +138,12 @@ Work from the repository audit, in roadmap order. Steps 1–12 are done, except 
 - 15 messages on the final code: all facts saved and all small talk skipped. A dentist appointment waited for approval as health information.
 - 7 live scenarios on the final code: 6 passed. Scenario 4 hit a request timeout while the machine was out of swap, and passed when repeated alone. The cause of the timeout was not proven. The provider refused 49 of 129 requests, with 1 fallback, so the run does not meet "no rate limits, no fallbacks".
 - In a browser, the chat shows the question about a name, accepts the answer and shows the approval card.
+### Dependency cleanup (2026-12-16)
+- Removed Redis: the client, its compatibility aliases, the old Redis-backed `daemon/auth.py`, and the Redis service in `docker-compose.yml` and CI. Nothing in the app used it; API keys are kept in SQLite.
+- Removed the unused Python packages `redis`, `pydantic-settings` and `packaging`, and the npm packages `sigma`, `graphology`, `graphology-layout-forceatlas2`, `graphology-types` and `reconnecting-websocket`.
+- Removed two copies of `icon.png`; the UI uses `ui/public/icon.png`.
+- Removed the historical `docs/phases`, `docs/audit`, `docs/memory_repair/diagnosis.md` and `docs/MIGRATION_MAP.md`; they remain in git history.
+
 ## Breaking changes
 | Area | Change |
 |---|---|
@@ -158,6 +164,7 @@ Work from the repository audit, in roadmap order. Steps 1–12 are done, except 
 | `KRYPTODB_USE_REAL_EMBEDDINGS=1` | Run `scripts/reembed.py` once, and again if facts were saved while it was `0` |
 | `KRYPTODB_EMBEDDING_MODEL`, `KRYPTODB_EMBEDDING_DIMS` | Removed; they changed the model for saving but not for searching |
 | `infrastructure.embeddings` | `EmbeddingService` and `CrossEncoderReranker` removed; `LocalSentenceEmbedder` has no `allow_fallback` |
+| Redis | No longer installed or started. `REDIS_URL` is ignored, and `kryptodb.storage` and `kryptodb.infrastructure.redis` are removed |
 | `pip install kryptodb` | No longer installs pytest |
 | Writing facts (chat, API, MCP) | A pronoun such as "she" or "it" is rejected as subject or object. "IT" in capitals is accepted |
 | `KRYPTODB_MAX_RECENT_TURNS` | Counts turns (a user message and its replies), not single messages |
@@ -190,8 +197,8 @@ No assertion was relaxed. Tests of the removed `AliasArbiter` API were deleted a
 
 ## Deferred
 - Encrypted mode: multi-scope fetch and delete, listing (returns nothing, with a warning), events, forget-user.
-- `daemon/auth.py`, `daemon/sessions.py`, `core/embeddings/queue.py` and the `kryptodb/storage` aliases are used only by tests or scripts. Removing them means removing or rewriting those tests.
+- `daemon/sessions.py` and `core/embeddings/queue.py` are used only by tests.
 - True token streaming; replies are buffered.
 - Older tests wait about 42 s per connection attempt when Neo4j is down.
-- Benchmarks were not re-run. Older files in `docs/audit` and `docs/phases` are historical and were not updated.
+- Benchmarks were not re-run.
 - `ui/src/app/globals.css` has about 90 class names that no component seems to use. They were left because that file is being redesigned.

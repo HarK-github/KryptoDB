@@ -9,7 +9,6 @@
     <img src="https://img.shields.io/badge/Protocol-FastMCP-000000" alt="FastMCP">
     <img src="https://img.shields.io/badge/Next.js-16.3-black?logo=next.js&logoColor=white" alt="Next.js">
     <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black" alt="React 19">
-    <img src="https://img.shields.io/badge/WebGL-Sigma.js-FF6600" alt="Sigma.js">
     <img src="https://img.shields.io/badge/Strict%20Eval-5%2F5%20Passed-brightgreen" alt="Strict Eval: 5/5 Passed">
     <img src="https://img.shields.io/badge/License-MIT-purple" alt="License: MIT">
   </p>
@@ -19,7 +18,10 @@
 
 **KryptoDB** is a production-grade, modular memory infrastructure platform engineered specifically for autonomous multi-agent systems and enterprise AI applications. It combines native **Neo4j plaintext storage with dense vector (384-dim Cosine) and BM25 fulltext indexing**, hybrid **Reciprocal Rank Fusion (RRF)** with semantic seed fallback, bounded **2-hop Cypher traversal with cycle suppression**, scale-harmonized **composite reranking**, **bi-temporal state supersession & historical routing**, dynamic schema evolution, and a cardinality-aware **MemoryRecord conflict engine**.
 
-KryptoDB exposes its graph memory substrate through unified **Model Context Protocol (FastMCP)** and **REST API** interfaces, backed by a real-time **Next.js WebGL Playground** for live memory exploration, query attribution, and access governance.
+KryptoDB exposes its graph memory substrate through unified **Model Context Protocol (FastMCP)** and **REST API** interfaces, backed by a real-time **Next.js Playground** for live memory exploration, query attribution, and access governance.
+
+* **Live Playground (Vercel):** [https://krypto-db.vercel.app](https://krypto-db.vercel.app)
+* **Live API (Render):** [https://kryptodb-api.onrender.com](https://kryptodb-api.onrender.com) ([`/health`](https://kryptodb-api.onrender.com/health), [`/ready`](https://kryptodb-api.onrender.com/ready))
 
 ---
 
@@ -34,9 +36,9 @@ KryptoDB exposes its graph memory substrate through unified **Model Context Prot
 * **Backend & API Layer:** Python 3.12+, FastAPI, FastMCP, Uvicorn, Pydantic v2
 * **Graph & Vector Engine:** Neo4j 5.x (Native Vector Indexing on Entities & Relationships, Lucene Fulltext, Cypher Traversal)
 * **Embeddings & Reranking:** SentenceTransformers (`all-MiniLM-L6-v2`, 384 dimensions), Cross-Encoder (`ms-marco-MiniLM-L-6-v2`), Reciprocal Rank Fusion ($k=60$)
-* **Agent Runtime & Storage:** LangGraph State Machine, SQLite Checkpointer, Redis 7.x, Human-In-The-Loop (HITL) Write Gating
+* **Agent Runtime & Storage:** LangGraph State Machine, SQLite Checkpointer, Human-In-The-Loop (HITL) Write Gating
 * **LLM Engine & Transport:** Google Gemini 3.5 (`gemini-3.5-flash-lite`), LangChain Google GenAI, Deterministic Offline Mock Engine, Real-Time WebSocket Streaming (`/chat/{thread_id}/stream`)
-* **Frontend Web Dashboard:** Next.js 16 (Turbopack), React 19, TypeScript, Tailwind CSS, Sigma.js WebGL, Graphology
+* **Frontend Web Dashboard:** Next.js 16 (Turbopack), React 19, TypeScript, Tailwind CSS, HTML canvas graph
 * **Architecture Verification:** `import-linter` (strictly enforcing layered boundary constraints)
 
 ---
@@ -48,7 +50,7 @@ flowchart TD
     subgraph Consumers ["Consumers & Agents"]
         Agent_MCP["AI Agents (Claude / Cursor / Windsurf / LangGraph)"]
         Client_App["Web Applications & Microservices"]
-        UI_Dash["KryptoDB Next.js WebGL Dashboard"]
+        UI_Dash["KryptoDB Next.js Dashboard"]
     end
 
     subgraph Interfaces ["Ingress Layer"]
@@ -73,7 +75,6 @@ flowchart TD
 
     subgraph Infrastructure ["Infrastructure Layer"]
         Neo4j_DB[("Neo4j Graph Store<br/>• Centralized Queries (queries.py)<br/>• Entity & Fact Vector Indexes (384-dim Cosine)<br/>• Entity Name & Fact Text BM25 Indexes")]
-        Redis_DB[("Redis Queue / Cache")]
         SQLite_DB[("SQLite Checkpointer<br/>(Durable Thread State)")]
     end
 
@@ -91,7 +92,6 @@ flowchart TD
     Port_Rer -.-> Infrastructure
 
     Ports --> Neo4j_DB
-    Ports --> Redis_DB
     Ports --> SQLite_DB
 ```
 
@@ -161,15 +161,14 @@ uv run python scripts/eval_kryptodb_strict.py
 
 ## 🖥 Web Dashboard & Visualizer (`ui/`)
 
-KryptoDB includes a Next.js 16 and React 19 web application for administration, graph exploration, and evaluation:
+KryptoDB includes a Next.js 16 and React 19 web application (`/playground`) structured as a 3-tab console plus a floating **Agent Activity** chat drawer:
 
-* **WebGL Sigma.js Graph Explorer:** High-performance WebGL graph rendering with ForceAtlas2 physics and real-time animated particle flows along retrieved 2-hop search paths.
-* **Interactive Hybrid Search & Provenance Console:** Query memory directly in natural language, inspect ranked attribution cards, score pills, and jump directly to highlighted nodes.
-* **Write-Time Fact Proposal & Conflict Modal:** Propose facts with autocomplete from `PredicateRegistry` and live conflict warnings for `Cardinality.ONE` predicates.
-* **Entity & Fact Inspector:** Inspect 384-dim embedding status, tenant boundary, cardinality, confidence, and perform single-click fact revocations (`DELETE /v1/memory/{id}`).
-* **Agents & Access Management:** Manage system agents, update allowed scopes, and mint/revoke Bearer API keys (`kdb-...`).
-* **Live Predicate Registry & Schema Rules:** View live cardinality definitions and schema representations.
-* **Audit Log:** Filter the hash-chained audit ledger (agent keys see their own tenant), next to the figures of a recorded benchmark run.
+* **Graph Explorer:** Custom radial canvas graph grouped by scope, with zoom, pan, collapsible clusters, highlighted 2-hop search paths, and a **Propose Fact** modal with live conflict warnings for `Cardinality.ONE` predicates.
+* **Interactive Hybrid Search & Provenance Console:** Query memory in natural language, inspect ranked attribution cards and score pills, and jump directly to highlighted nodes.
+* **Entity & Fact Inspector:** Inspect embedding status, tenant boundary, cardinality, confidence, and perform single-click fact revocations (`DELETE /v1/memory/{id}`).
+* **Agents & Keys:** Connect with `KRYPTODB_ADMIN_API_KEY`, manage system agents, update allowed scopes, and mint/revoke Bearer API keys (`kdb-...`).
+* **Audit Log:** Filter the hash-chained audit ledger (agent keys see their own tenant).
+* **Agent Activity (Chat):** Real-time WebSocket chat (`/chat/{thread_id}/stream`) with inline fact pills and human-in-the-loop write approvals.
 
 ---
 
@@ -178,8 +177,8 @@ KryptoDB includes a Next.js 16 and React 19 web application for administration, 
 ### 1. Prerequisites
 * **Python:** 3.12+ (managed with [`uv`](https://docs.astral.sh/uv/))
 * **Node.js:** 20+ and `npm`
-* **Neo4j:** 5.x Community or Enterprise (default: `bolt://localhost:7687`)
-* **Docker:** runs Neo4j, or the complete stack. Redis is needed only by some tests and benchmarks.
+* **Neo4j:** 5.x local (`bolt://localhost:7687`) or **Neo4j AuraDB** (`neo4j+s://<id>.databases.neo4j.io`)
+* **Docker:** runs Neo4j, or the complete stack.
 
 ### 2. Clone and Setup Environment
 
@@ -195,13 +194,23 @@ Set `KRYPTODB_ADMIN_API_KEY` in `.env`; the daemon refuses to start without it:
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
-The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key, for example:
+The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key (Gemini, or an OpenAI-compatible endpoint via `OPENAI_BASE_URL` for model names that start with `gpt-`):
 ```ini
 LLM_MODEL=gemini-3.5-flash-lite
 GEMINI_API_KEY=your_gemini_api_key
+# Or OpenAI / OpenAI-compatible (e.g. CoArena):
+# LLM_MODEL=gpt-4o-mini
+# OPENAI_API_KEY=your_api_key
+# OPENAI_BASE_URL=https://coarena.ai/api/v1
 ```
 
-Start Neo4j:
+If hosting the UI on a separate origin (such as Vercel), set `KRYPTODB_CORS_ORIGINS` on the backend and `NEXT_PUBLIC_KRYPTODB_URL` on the frontend:
+```ini
+KRYPTODB_CORS_ORIGINS=https://krypto-db.vercel.app,http://localhost:3000
+NEXT_PUBLIC_KRYPTODB_URL=https://kryptodb-api.onrender.com
+```
+
+Start Neo4j (skip if using Neo4j AuraDB):
 ```bash
 docker compose up -d neo4j
 ```
@@ -213,7 +222,7 @@ docker compose up -d neo4j
 uv run uvicorn kryptodb.daemon.app:app --host 0.0.0.0 --port 8000 --reload
 ```
 * Backend API Documentation: `http://localhost:8000/docs`
-* Health Check: `http://localhost:8000/healthz`
+* Health & Readiness Checks: `http://localhost:8000/health`, `http://localhost:8000/ready`, `http://localhost:8000/healthz`
 
 ### 4. Start the Web Dashboard
 
@@ -224,7 +233,7 @@ npm run dev
 ```
 * Dashboard UI: `http://localhost:3000` (or `http://localhost:3000/playground`)
 
-Paste the admin key under **Agents & Access**, then create a key for each agent.
+Paste the admin key under **Agents & Keys** (`Connect Admin`), then create a key for each agent.
 
 ### Or run everything in Docker
 
@@ -400,7 +409,6 @@ kryptodb/
   infrastructure/
     embeddings/     # LocalSentenceEmbedder (sentence-transformers adapter)
     neo4j/          # Client, schema (indexes), Cypher queries, Neo4jMemoryStore, PlaintextNeo4jRetriever, EncryptedStore/Retrieval
-    redis/          # Redis client and cache
     crypto/         # Experimental encrypted mode: keyring, AES-256-GCM envelope, HMAC blind indexing, RAMVectorIndex
     audit_ledger.py # Tamper-evident SHA-256 append-only hash-chained audit ledger
   workers/          # Plaintext audit scanner (encrypted mode)

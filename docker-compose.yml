@@ -20,14 +20,6 @@ services:
       retries: 12
       start_period: 30s
 
-  # Not used by the daemon; only some tests and benchmarks need it
-  redis:
-    image: redis:7.4-alpine
-    ports:
-      - "6380:6379"
-    volumes:
-      - redis_data:/data
-
   # ── Backend daemon ─────────────────────────────────────────────────────────
   daemon:
     build:
@@ -47,6 +39,7 @@ services:
       KRYPTODB_MAX_RECENT_CHARS: ${KRYPTODB_MAX_RECENT_CHARS:-8000}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
       OLLAMA_BASE_URL: ${DOCKER_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -76,6 +69,5 @@ services:
 
 volumes:
   neo4j_data:
-  redis_data:
   ui_node_modules:
   daemon_data:
