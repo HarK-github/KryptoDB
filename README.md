@@ -194,7 +194,7 @@ Set `KRYPTODB_ADMIN_API_KEY` in `.env`; the daemon refuses to start without it:
 ```bash
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
-The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key (Gemini or any OpenAI-compatible endpoint via `OPENAI_BASE_URL`):
+The other defaults work as they are: plaintext storage and the offline `deterministic-engine`. To chat with a real model, set `LLM_MODEL` and its key (Gemini, or an OpenAI-compatible endpoint via `OPENAI_BASE_URL` for model names that start with `gpt-`):
 ```ini
 LLM_MODEL=gemini-3.5-flash-lite
 GEMINI_API_KEY=your_gemini_api_key

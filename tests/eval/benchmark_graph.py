@@ -48,9 +48,9 @@ CREATE (divEng)-[:HAS_TEAM {permission_scope:"ORG:acme-structure", trust_weight:
         source_agent_id:"org-sync", valid_from:datetime(), valid_to:null}]->(teamFrontend)
 
 CREATE (alice:PERSON:KryptoDBBenchmark {id:"Alice", permission_scope:"ORG:acme-structure"})
-CREATE (bob:PERSON   {id:"Bob",   permission_scope:"ORG:acme-structure"})
+CREATE (bob:PERSON:KryptoDBBenchmark {id:"Bob",   permission_scope:"ORG:acme-structure"})
 CREATE (carol:PERSON:KryptoDBBenchmark {id:"Carol", permission_scope:"ORG:acme-structure"})
-CREATE (dave:PERSON  {id:"Dave",  permission_scope:"ORG:acme-structure"})
+CREATE (dave:PERSON:KryptoDBBenchmark {id:"Dave",  permission_scope:"ORG:acme-structure"})
 CREATE (teamIR)-[:HAS_MEMBER {permission_scope:"ORG:acme-structure", trust_weight:1.0,
         source_agent_id:"org-sync", valid_from:datetime(), valid_to:null}]->(alice)
 CREATE (teamIR)-[:HAS_MEMBER {permission_scope:"ORG:acme-structure", trust_weight:1.0,
