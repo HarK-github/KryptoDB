@@ -19,7 +19,7 @@
 - **Scale-Harmonized Composite Reranking**: Relevance by shared words or meaning, mean edge confidence, recency decay, and hop penalties.
 - **Single Choke Point Multitenancy**: Strict enforcement of `tenant_id`, allowed scopes, active lifecycle status, and temporal validity through `RequestContext` and `FilterBuilder`.
 - **Human-in-the-Loop (HITL) Gating**: LangGraph state machine interrupts on sensitive scopes (`CONFIDENTIAL`, `RESTRICTED`), backed by durable checkpointers and rejection auditing.
-- **Real-Time WebGL Visualizer**: Next.js 16 / React 19 interface with 3D Earth Graph, Sigma.js ForceAtlas2 graph physics, and animated particle retrieval paths.
+- **Web Console**: Next.js 16 / React 19 interface with a canvas graph explorer, live agent chat and approval cards.
 
 ---
 
@@ -33,7 +33,7 @@ flowchart TD
         Agent_Claude["Claude Desktop / Windsurf / Cursor"]
         Agent_LangGraph["Autonomous LangGraph Agents"]
         External_Apps["Microservices & External Apps"]
-        Web_UI["Next.js WebGL Playground (ui/)"]
+        Web_UI["Next.js Playground (ui/)"]
     end
 
     subgraph Ingress ["Dual Ingress Layer (kryptodb/interfaces/)"]
@@ -72,7 +72,6 @@ flowchart TD
         Neo4j_Ret["PlaintextNeo4jRetriever / EncryptedRetrievalService"]
         Neo4j_Queries["Centralized Cypher Repository<br/>(kryptodb/infrastructure/neo4j/queries.py)"]
         Neo4j_DB[("Neo4j 5.x Graph Database<br/>• Entity & Fact Vector Indexes<br/>• Fulltext Lucene Indexes")]
-        Redis_DB[("Redis 7.x Queue / Cache")]
         Sentence_Emb["LocalSentenceEmbedder<br/>(kryptodb/infrastructure/embeddings/sentence_transformer.py)"]
     end
 
@@ -87,7 +86,6 @@ flowchart TD
     Neo4j_Store --> Neo4j_Queries
     Neo4j_Ret --> Neo4j_Queries
     Neo4j_Queries --> Neo4j_DB
-    Ports --> Redis_DB
     Ports --> Sentence_Emb
 ```
 
@@ -294,10 +292,10 @@ To prevent output stack contamination (DEF-02):
 
 ---
 
-### 3.6. Next.js WebGL Frontend (`ui/`)
+### 3.6. Next.js Frontend (`ui/`)
 
 The frontend application provides real-time visualization and administrative governance:
-- **Graph Explorer ([`GraphExplorer.tsx`](../ui/src/app/GraphExplorer.tsx))**: Sigma.js WebGL canvas utilizing ForceAtlas2 physics layout, color-coded by tenant and scope, with animated particle pulses along active multi-hop retrieval paths.
+- **Graph Explorer ([`GraphExplorer.tsx`](../ui/src/app/GraphExplorer.tsx))**: HTML canvas graph grouped by scope, with zoom, pan, collapsible clusters and highlighted search paths.
 - **3D Earth Graph ([`earth-graph.tsx`](../ui/src/components/earth-graph.tsx))**: Global orbital graph view mapping multi-region cloud deployment nodes and cross-tenant bridges.
 - **Interactive Chat Popup ([`ChatPopup.tsx`](../ui/src/app/ChatPopup.tsx))**: Real-time streaming chat interface with interactive memory cards:
   - Yellow cards for pending HITL writes with one-click Approve/Reject buttons.

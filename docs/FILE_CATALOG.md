@@ -19,7 +19,6 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
    - [Identity & Security (`kryptodb/core/identity/`)](#16-identity--security-kryptodbcoreidentity)
 2. [Infrastructure Layer (`kryptodb/infrastructure/`)](#2-infrastructure-layer-kryptodbinfrastructure)
    - [Neo4j Graph Infrastructure (`kryptodb/infrastructure/neo4j/`)](#21-neo4j-graph-infrastructure-kryptodbinfrastructureneo4j)
-   - [Redis Infrastructure (`kryptodb/infrastructure/redis/`)](#22-redis-infrastructure-kryptodbinfrastructureredis)
 3. [Interfaces & Ingress (`kryptodb/interfaces/`)](#3-interfaces--ingress-kryptodbinterfaces)
    - [MCP Protocol Adapter (`kryptodb/interfaces/mcp/`)](#31-mcp-protocol-adapter-kryptodbinterfacesmcp)
    - [HTTP REST & WebSocket Gateway (`kryptodb/interfaces/http/`)](#32-http-rest--websocket-gateway-kryptodbinterfaceshttp)
@@ -331,14 +330,6 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 
 ---
 
-### 2.2. Redis Infrastructure (`kryptodb/infrastructure/redis/`)
-
-#### [`kryptodb/infrastructure/redis/client.py`](../kryptodb/infrastructure/redis/client.py)
-- **Purpose**: Redis connection client managing lock acquisition and embedding queues.
-- **Export**: `redis_client`.
-
----
-
 ## 3. Interfaces & Ingress (`kryptodb/interfaces/`)
 
 ### 3.1. MCP Protocol Adapter (`kryptodb/interfaces/mcp/`)
@@ -381,7 +372,7 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
   - `POST /chat/{thread_id}/message`: HTTP conversational ingress.
 
 #### [`kryptodb/interfaces/http/routes/graph.py`](../kryptodb/interfaces/http/routes/graph.py)
-- **Purpose**: Visualization snapshot endpoint (`GET /graph/snapshot`) supplying node coordinates and edge metadata to the Next.js WebGL canvas.
+- **Purpose**: Visualization snapshot endpoint (`GET /graph/snapshot`) supplying node coordinates and edge metadata to the Next.js graph canvas.
 
 #### [`kryptodb/interfaces/http/routes/admin.py`](../kryptodb/interfaces/http/routes/admin.py)
 - **Purpose**: Administrative endpoints for managing agent permissions, Allowed Scopes, and API keys (`POST /admin/agents`).
@@ -417,8 +408,8 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 - **Purpose**: FastAPI application factory (`create_app()`). Configures CORS, lifecycle hooks (ensuring Neo4j schema on boot), and mounts all REST routers.
 - **Export**: `app = create_app()`.
 
-#### [`kryptodb/daemon/auth.py`, `sessions.py`](../kryptodb/daemon/)
-- **Purpose**: Session keyring (`SessionKeyring`) and legacy session compatibility wrappers supporting unit tests (`core/identity/` holds canonical auth and policy).
+#### [`kryptodb/daemon/sessions.py`](../kryptodb/daemon/sessions.py)
+- **Purpose**: Session keyring (`SessionKeyring`), used only by unit tests (`core/identity/` holds canonical auth and policy).
 
 ---
 
@@ -444,16 +435,16 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 - **Purpose**: Landing page and overview dashboard displaying live system status, active agents, and schema ontology.
 
 #### [`ui/src/app/playground/page.tsx`](../ui/src/app/playground/page.tsx)
-- **Purpose**: Primary interactive console embedding the Sigma.js graph visualizer alongside the chat popup.
+- **Purpose**: Primary interactive console embedding the graph explorer alongside the chat popup.
 
 #### [`ui/src/app/GraphExplorer.tsx`](../ui/src/app/GraphExplorer.tsx)
-- **Purpose**: WebGL canvas using Sigma.js and Graphology. Renders nodes and edges with ForceAtlas2 physics layout, color-coded by scope, with real-time edge highlight animations.
+- **Purpose**: HTML canvas graph grouped by scope, with zoom, pan, collapsible clusters and highlighted search paths.
 
 #### [`ui/src/app/ChatPopup.tsx`](../ui/src/app/ChatPopup.tsx)
 - **Purpose**: Real-time streaming conversational chat interface communicating via WebSockets. Supports interactive HITL approval cards and fact attribution tags.
 
 #### [`ui/src/components/earth-graph.tsx`](../ui/src/components/earth-graph.tsx)
-- **Purpose**: Three.js/WebGL 3D orbital globe visualization projecting multi-region entity infrastructure and cross-tenant relationships.
+- **Purpose**: Animated SVG globe on the landing page.
 
 #### [`ui/src/app/layout.tsx`](../ui/src/app/layout.tsx)
 - **Purpose**: Global HTML layout and metadata configuration for the Next.js application.
@@ -520,4 +511,4 @@ This document provides an exhaustive, authoritative catalog detailing the exact 
 - **`interfaces/`**: Tests verifying bit-for-bit contract parity between FastMCP tools and REST `/v1` endpoints.
 - **`memory/`**: Tests for `MemoryService`, `ConflictEngine`, `EntityResolver`, and `WritePolicy`.
 - **`retrieval/`**: Tests for `FilterBuilder` choke point, hybrid RRF, 2-hop traversal, and cross-encoder ranking.
-- **`storage/`**: Tests for raw storage client drivers and resilience.
+- **`storage/`**: Neo4j client health check.

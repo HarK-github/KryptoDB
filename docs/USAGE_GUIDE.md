@@ -36,7 +36,7 @@ KryptoDB is a **scoped, temporal, cryptographically verifiable knowledge-graph m
                 └───────────────────────────────────────────────────────┘
 ```
 
-- **Strict Core Isolation:** `kryptodb/core/` has **zero** imports of `neo4j`, `redis`, `fastapi`, `sentence_transformers`, or `kryptodb.infrastructure`. All concrete adapters are wired once in the composition root ([`wire_runtime_services`](file:///mnt/DE94962594960067/Users/kandp/Documents/Work/Git_Files/AIAgent/kryptodb/daemon/app.py)).
+- **Strict Core Isolation:** `kryptodb/core/` has **zero** imports of `neo4j`, `fastapi`, `sentence_transformers`, or `kryptodb.infrastructure`. All concrete adapters are wired once in the composition root ([`wire_runtime_services`](file:///mnt/DE94962594960067/Users/kandp/Documents/Work/Git_Files/AIAgent/kryptodb/daemon/app.py)).
 
 ### 1.2. Write Path (`propose_memory`)
 
@@ -70,10 +70,10 @@ KryptoDB is a **scoped, temporal, cryptographically verifiable knowledge-graph m
 
 ### Prerequisites
 
-Start Neo4j (and Redis if using queues):
+Start Neo4j:
 
 ```bash
-docker compose up -d neo4j redis
+docker compose up -d neo4j
 ```
 
 Install dependencies with `uv`:

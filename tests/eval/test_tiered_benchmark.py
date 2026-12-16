@@ -7,7 +7,7 @@ import time
 import pytest
 from kryptodb.infrastructure.neo4j.client import neo4j_client
 from tests.eval.benchmark_queries import BENCHMARK_TIERS
-from tests.eval.benchmark_graph import seed_benchmark_graph
+from tests.eval.benchmark_graph import CYPHER_CLEANUP, seed_benchmark_graph
 
 
 def is_live_stack_available() -> bool:
@@ -65,7 +65,7 @@ def seeded_graph():
     neo4j_client.execute_query_with_retry("RETURN 1")
     yield
     # Cleanup after eval run
-    neo4j_client.execute_query_with_retry("MATCH (n) DETACH DELETE n")
+    neo4j_client.execute_query_with_retry(CYPHER_CLEANUP)
 
 
 @pytest.mark.parametrize("tier_id", [f"T{i}" for i in range(8)])
@@ -75,6 +75,9 @@ def test_tiered_query_execution_and_budgets(tier_id: str, seeded_graph):
     asserts retrieval correctness, and verifies latency is within budget.
     """
     tier = BENCHMARK_TIERS[tier_id]
+
+    # The first run of a query includes planning it; the budget is for executing a planned query
+    neo4j_client.execute_query_with_retry(tier.raw_cypher)
 
     # Measure raw Cypher execution latency
     start_time = time.perf_counter()
