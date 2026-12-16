@@ -26,7 +26,7 @@ KryptoDB exposes its graph memory substrate through unified **Model Context Prot
 ---
 
 <div align="center">
-  <img src="./image-1.png?v=1" alt="KryptoDB Web Dashboard" style="max-width: 100%; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.4);" />
+  <img src="./image-1.png?v=2" alt="KryptoDB Web Dashboard" style="max-width: 100%; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.4);" />
 </div>
 
 ---
