@@ -83,8 +83,8 @@ CREATE (task2)-[:TARGETS {permission_scope:"PROJECT:alpha", trust_weight:0.9,
 """
 
 CYPHER_SEED_LINEAGE = """
-MATCH (cve:CVE {id:"CVE-2026-11342"})
-MATCH (proj:PROJECT {id:"Project-Alpha-Response"})
+MATCH (cve:CVE:KryptoDBBenchmark {id:"CVE-2026-11342"})
+MATCH (proj:PROJECT:KryptoDBBenchmark {id:"Project-Alpha-Response"})
 CREATE (hyp:CONCEPT:KryptoDBBenchmark {id:"Initial-Access-Hypothesis", permission_scope:"RESEARCH:threat-intel"})
 CREATE (cve)-[r1:SUGGESTS {id:"e-l1", permission_scope:"RESEARCH:threat-intel", trust_weight:0.85,
         source_agent_id:"threat-analyst", valid_from:datetime(), valid_to:null,
@@ -95,19 +95,19 @@ CREATE (hyp)-[r2:INFORMS {id:"e-l2", permission_scope:"PROJECT:alpha", trust_wei
         source_agent_id:"threat-analyst", valid_from:datetime(), valid_to:null,
         derived_from:["e-l1"]}]->(plan)
 WITH plan
-MATCH (task1:TASK {id:"Contain-Fox-Kitten"})
+MATCH (task1:TASK:KryptoDBBenchmark {id:"Contain-Fox-Kitten"})
 CREATE (plan)-[r3:EXECUTES_AS {id:"e-l3", permission_scope:"PROJECT:alpha", trust_weight:0.9,
         source_agent_id:"ops-agent", valid_from:datetime(), valid_to:null,
         derived_from:["e-l2"]}]->(task1)
 WITH task1
-MATCH (alice:PERSON {id:"Alice"})
+MATCH (alice:PERSON:KryptoDBBenchmark {id:"Alice"})
 CREATE (task1)-[r4:ASSIGNED_TO {id:"e-l4", permission_scope:"ORG:acme-structure", trust_weight:1.0,
         source_agent_id:"ops-agent", valid_from:datetime(), valid_to:null,
         derived_from:["e-l3"]}]->(alice)
 """
 
 CYPHER_SEED_TEMPORAL = """
-MATCH (bob:PERSON {id:"Bob"})
+MATCH (bob:PERSON:KryptoDBBenchmark {id:"Bob"})
 CREATE (pLegacy:PROJECT:KryptoDBBenchmark {id:"Project-Legacy-Audit", permission_scope:"PROJECT:alpha"})
 CREATE (bob)-[w1:WORKS_ON {id:"e-w1", permission_scope:"PROJECT:alpha", trust_weight:0.8,
         source_agent_id:"personal-assistant", valid_from:date("2026-06-01"),
@@ -118,7 +118,7 @@ CREATE (bob)-[w2:WORKS_ON {id:"e-w2", permission_scope:"PROJECT:alpha", trust_we
         source_agent_id:"personal-assistant", valid_from:date("2026-07-01"),
         valid_to:date("2026-07-20"), superseded_by:"e-w3"}]->(proj2)
 WITH bob
-MATCH (proj:PROJECT {id:"Project-Alpha-Response"})
+MATCH (proj:PROJECT:KryptoDBBenchmark {id:"Project-Alpha-Response"})
 CREATE (bob)-[w3:WORKS_ON {id:"e-w3", permission_scope:"PROJECT:alpha", trust_weight:0.8,
         source_agent_id:"personal-assistant", valid_from:date("2026-07-20"), valid_to:null,
         superseded_by:null}]->(proj)
@@ -128,8 +128,8 @@ CYPHER_SEED_CONFLICT = """
 CREATE (:IOC:KryptoDBBenchmark {id:"C2-Server-IP-203.0.113.44", permission_scope:"PROJECT:alpha"})
 CREATE (:IOC:KryptoDBBenchmark {id:"C2-Server-IP-203.0.113.91", permission_scope:"PROJECT:alpha"})
 WITH 1 AS dummy
-MATCH (ip1:IOC {id:"C2-Server-IP-203.0.113.44"}), (ip2:IOC {id:"C2-Server-IP-203.0.113.91"})
-MATCH (org:ORGANIZATION {id:"ACME-Corp"})
+MATCH (ip1:IOC:KryptoDBBenchmark {id:"C2-Server-IP-203.0.113.44"}), (ip2:IOC:KryptoDBBenchmark {id:"C2-Server-IP-203.0.113.91"})
+MATCH (org:ORGANIZATION:KryptoDBBenchmark {id:"ACME-Corp"})
 CREATE (org)-[:HOSTED_ON {id:"e-c1", permission_scope:"PROJECT:alpha", trust_weight:0.5,
         source_agent_id:"recon-agent", valid_from:datetime(), valid_to:datetime(),
         superseded_by:"e-c2"}]->(ip1)
